@@ -1,0 +1,415 @@
+// The failure-only repair card. Rust pushes views through window.__dshDoctor;
+// everything the card asks for goes back as a dsh-window:// verb.
+(function () {
+  var zh = (window.__DSH_LANG__ || 'zh') === 'zh';
+  function t(chinese, english) {
+    return zh ? chinese : english;
+  }
+  function id(name) {
+    return document.getElementById(name);
+  }
+  function signal(verb) {
+    window.location.href = 'dsh-window://' + verb;
+  }
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  var card = id('doctor');
+  var chat = id('doctor-chat');
+  var input = id('doctor-input');
+  var send = id('doctor-send');
+  var form = id('doctor-form');
+  var picker = id('doctor-model');
+  var begin = id('doctor-start');
+  var progress = id('doctor-progress');
+
+  var lastDoctor = null;
+  var busySince = 0;
+  var ticker = null;
+  // Which answers' step lists are open, by position, so a redraw while the
+  // next run streams in does not fold them away.
+  var openSteps = {};
+
+  id('doctor-title').textContent = t('AI 修复', 'AI repair');
+  id('doctor-intro').textContent = t(
+    '用你在 dsh 里配置的 AI 查明原因；确认后，它可以直接帮你修好。',
+    'The AI you configured in dsh finds the cause and, once you agree, fixes it.'
+  );
+  begin.textContent = t('开始诊断', 'Diagnose');
+  id('doctor-privacy').textContent = t(
+    '只发送脱敏后的报错、插件列表和配置片段，不含 API Key。修改前会先备份，可一键撤销。',
+    'Only the redacted error, plugin list and config excerpts are sent, never API keys. Changes are backed up first and can be undone.'
+  );
+  input.placeholder = t('继续追问，或补充你看到的情况…', 'Ask a follow-up, or add what you saw…');
+  send.textContent = t('发送', 'Send');
+  id('doctor-undo').textContent = t('撤销 AI 的修改', 'Undo the AI\'s changes');
+  id('doctor-logs').textContent = t('日志', 'Logs');
+  id('doctor-config').textContent = t('配置', 'Config');
+  picker.title = t('诊断用的模型', 'Model used for the diagnosis');
+
+  function ask(text) {
+    signal('doctor-ask?text=' + encodeURIComponent(text));
+  }
+
+  function canAsk(view) {
+    return !!(view && view.active && !view.busy && !view.blocked && !view.restarting);
+  }
+
+  // Whether anything has been asked about the failure on screen. A card
+  // carried over from a repair that did not work starts again after its note.
+  function askedSinceFailure(messages) {
+    for (var i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'note') return false;
+      if (messages[i].role === 'user') return true;
+    }
+    return false;
+  }
+
+  function render(view) {
+    lastDoctor = view;
+    card.hidden = !view.active;
+    if (!view.active) {
+      stopTicker();
+      return;
+    }
+    var messages = view.messages || [];
+    var asked = askedSinceFailure(messages);
+    var ready = canAsk(view);
+
+    // Before the first question: one sentence, one button. After it: the
+    // conversation and a box to carry it on.
+    card.classList.toggle('fresh', !messages.length);
+    id('doctor-intro').hidden = !!messages.length;
+    begin.hidden = asked || view.busy || view.restarting;
+    begin.disabled = !ready;
+    begin.textContent = view.checking
+      ? t('正在检查环境…', 'Checking the environment…')
+      : messages.length
+        ? t('重新诊断', 'Diagnose again')
+        : t('开始诊断', 'Diagnose');
+    id('doctor-privacy').hidden = !!messages.length;
+    form.hidden = !asked || !!view.busy || !!view.restarting;
+    send.disabled = !ready;
+    input.disabled = !ready;
+
+    renderPicker(view);
+    renderWarnings(view);
+    renderChat(view, messages);
+    renderProgress(view);
+    renderFoot(view);
+  }
+
+  // dsh's default first, then every configured model by provider. Hidden
+  // until the list arrives, and when there is nothing to choose between.
+  function renderPicker(view) {
+    var models = view.models || [];
+    picker.hidden = models.length < 2;
+    picker.disabled = !!view.busy || !!view.restarting;
+    var key = JSON.stringify([models, view.defaultModel]);
+    if (picker.dataset.key !== key) {
+      picker.dataset.key = key;
+      picker.textContent = '';
+      var def = el('option', '', t('dsh 默认', 'dsh default') + (view.defaultModel ? '（' + short(view.defaultModel) + '）' : ''));
+      def.value = '';
+      picker.appendChild(def);
+      var groups = {};
+      models.forEach(function (model) {
+        var group = groups[model.group];
+        if (!group) {
+          group = groups[model.group] = el('optgroup');
+          group.label = model.group;
+          picker.appendChild(group);
+        }
+        var option = el('option', '', model.name);
+        option.value = model.id;
+        group.appendChild(option);
+      });
+    }
+    picker.value = view.choice || '';
+  }
+
+  function short(modelId) {
+    var slash = String(modelId).indexOf('/');
+    return slash < 0 ? modelId : modelId.slice(slash + 1);
+  }
+
+  // Only what needs attention; a healthy environment says nothing.
+  function renderWarnings(view) {
+    var list = id('doctor-warnings');
+    list.textContent = '';
+    var rows = [];
+    if (view.blocked) rows.push({ status: 'error', text: view.blocked });
+    (view.checks || []).forEach(function (item) {
+      if (item.status === 'warn' || item.status === 'error') {
+        if (view.blocked && item.detail === view.blocked) return;
+        rows.push({ status: item.status, text: item.name + t('：', ': ') + item.detail });
+      }
+    });
+    rows.forEach(function (row) {
+      list.appendChild(el('li', row.status, row.text));
+    });
+    list.hidden = !rows.length;
+  }
+
+  function renderChat(view, messages) {
+    chat.textContent = '';
+    messages.forEach(function (message, index) {
+      var role = message.role;
+      if (role === 'user') {
+        chat.appendChild(el('div', 'doctor-msg user', message.content));
+        return;
+      }
+      if (role === 'note') {
+        chat.appendChild(el('div', 'doctor-msg note', message.content));
+        return;
+      }
+      var row = el('div', 'doctor-msg ' + (role === 'error' ? 'error' : 'assistant'));
+      if (message.steps && message.steps.length) row.appendChild(stepList(message.steps, index));
+      var body = el('div');
+      if (role === 'assistant') rich(body, message.content);
+      else body.textContent = message.content;
+      row.appendChild(body);
+      if (message.changes && message.changes.length) {
+        var changed = el('div', 'doctor-changes');
+        changed.appendChild(el('strong', '', t('已修改', 'Changed')));
+        var list = el('ul');
+        message.changes.forEach(function (change) {
+          list.appendChild(el('li', '', change));
+        });
+        changed.appendChild(list);
+        row.appendChild(changed);
+      }
+      // The repairs the model proposed, as buttons. Rust only sends them for
+      // the latest answer and checks each again when it is pressed.
+      var actions = message.actions || [];
+      if (actions.length) {
+        var bar = el('div', 'doctor-repairs');
+        actions.forEach(function (action, position) {
+          var button = el('button', position === 0 ? 'primary' : '', action.label);
+          button.type = 'button';
+          button.disabled = !canAsk(view);
+          button.addEventListener('click', function () {
+            repair(action);
+          });
+          bar.appendChild(button);
+        });
+        row.appendChild(bar);
+      }
+      chat.appendChild(row);
+    });
+    chat.hidden = !messages.length;
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  // What the agent looked at, folded: the answer is what matters, the trail
+  // is there for whoever wants to check it.
+  function stepList(steps, index) {
+    var box = el('details', 'doctor-steps');
+    box.open = !!openSteps[index];
+    box.addEventListener('toggle', function () {
+      openSteps[index] = box.open;
+    });
+    box.appendChild(el('summary', '', t('查看了 ' + steps.length + ' 处', steps.length + (steps.length === 1 ? ' step' : ' steps'))));
+    var list = el('ol');
+    steps.forEach(function (step) {
+      list.appendChild(el('li', '', step));
+    });
+    box.appendChild(list);
+    return box;
+  }
+
+  // While a run is going: the pixel wave from the loading page, what it is
+  // doing right now, how long it has taken, and a way to stop it.
+  function renderProgress(view) {
+    var active = !!view.busy || !!view.restarting;
+    progress.hidden = !active;
+    if (!active) {
+      busySince = 0;
+      stopTicker();
+      return;
+    }
+    if (!busySince) busySince = Date.now();
+    var steps = view.steps || [];
+    var doing = view.restarting
+      ? t('已修改，正在重启 dsh 验证…', 'Changed; restarting dsh to check…')
+      : steps.length
+        ? steps[steps.length - 1]
+        : view.repairing
+          ? t('正在准备修复', 'Getting ready to repair')
+          : t('正在连接 AI', 'Connecting to the AI');
+    id('doctor-doing').textContent = doing;
+    id('doctor-stop').hidden = !view.busy;
+    id('doctor-stop').disabled = false;
+    id('doctor-stop').textContent = t('取消', 'Cancel');
+    tick();
+    startTicker();
+  }
+
+  function tick() {
+    var seconds = Math.max(0, Math.floor((Date.now() - busySince) / 1000));
+    id('doctor-elapsed').textContent = t(seconds + ' 秒', seconds + 's');
+  }
+
+  function startTicker() {
+    if (!ticker) ticker = setInterval(tick, 1000);
+  }
+
+  function stopTicker() {
+    if (ticker) clearInterval(ticker);
+    ticker = null;
+  }
+
+  function renderFoot(view) {
+    var meta = id('doctor-meta');
+    meta.textContent = view.model ? view.model + route(view.network) : '';
+    var undo = id('doctor-undo');
+    undo.hidden = !view.canUndo;
+  }
+
+  // A small, safe subset of Markdown, since models write it whatever they are
+  // told: code blocks, headings and list markers, **bold** and `code`. Built
+  // from text nodes — nothing the model says is ever parsed as HTML.
+  function rich(box, text) {
+    box.className = 'doctor-rich';
+    var parts = String(text).split(/```[^\n]*\n?/);
+    var blank = false;
+    parts.forEach(function (part, index) {
+      if (index % 2 === 1) {
+        box.appendChild(el('pre', '', part.replace(/\n$/, '')));
+        blank = false;
+        return;
+      }
+      part.split('\n').forEach(function (line) {
+        if (!line.trim()) {
+          if (!blank && box.lastChild) box.appendChild(el('div', 'gap'));
+          blank = true;
+          return;
+        }
+        blank = false;
+        var row = el('div');
+        var heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
+        var bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
+        var numbered = /^\s*(\d+)[.)、]\s+(.*)$/.exec(line);
+        if (heading) {
+          var strong = el('strong');
+          inline(strong, heading[1]);
+          row.appendChild(strong);
+        } else if (bullet) {
+          row.className = 'item';
+          row.appendChild(el('span', 'mark', '•'));
+          inline(row, bullet[1]);
+        } else if (numbered) {
+          row.className = 'item';
+          row.appendChild(el('span', 'mark', numbered[1] + '.'));
+          inline(row, numbered[2]);
+        } else {
+          inline(row, line);
+        }
+        box.appendChild(row);
+      });
+    });
+  }
+
+  function inline(parent, text) {
+    text.split(/(\*\*[^*]+\*\*|`[^`]+`)/).forEach(function (piece) {
+      if (!piece) return;
+      if (/^\*\*[^*]+\*\*$/.test(piece)) parent.appendChild(el('strong', '', piece.slice(2, -2)));
+      else if (/^`[^`]+`$/.test(piece)) parent.appendChild(el('code', '', piece.slice(1, -1)));
+      else parent.appendChild(document.createTextNode(piece));
+    });
+  }
+
+  // How the last request got out. A proxy that failed while a direct
+  // connection worked is itself a finding about this machine.
+  function route(network) {
+    if (!network) return '';
+    if (network.proxyFailed) {
+      return t(' · 代理不通，已直连', ' · proxy failed, went direct');
+    }
+    if (network.route === 'proxy') return t(' · 经代理', ' · via proxy');
+    return '';
+  }
+
+  function repair(action) {
+    if (action.restarts) {
+      document.body.classList.remove('failed', 'retryable', 'rescuable', 'fixable');
+      id('status').textContent = t('正在启动 dsh…', 'Starting dsh…');
+    }
+    var verb = 'doctor-act?id=' + encodeURIComponent(action.id);
+    if (action.plugin) verb += '&plugin=' + encodeURIComponent(action.plugin);
+    signal(verb);
+  }
+
+  function roleLabel(role) {
+    if (role === 'user') return t('你', 'You');
+    if (role === 'error') return t('Doctor（出错）', 'Doctor (error)');
+    if (role === 'note') return t('提示', 'Note');
+    return 'Doctor';
+  }
+
+  window.__dshDoctor = render;
+
+  // Appended by the page's own "copy details" button, so there is one report
+  // with everything in it rather than two buttons with half each.
+  window.__dshDoctorReport = function () {
+    var view = lastDoctor;
+    if (!view || !view.active) return '';
+    var lines = [t('—— 环境检查 ——', '--- Environment ---')];
+    (view.checks || []).forEach(function (item) {
+      lines.push(item.name + ': ' + item.detail);
+    });
+    var messages = view.messages || [];
+    if (messages.length) {
+      lines.push('', t('—— AI 修复 ——', '--- AI repair ---'));
+      if (view.model) lines.push(t('模型：', 'Model: ') + view.model + route(view.network));
+      messages.forEach(function (message) {
+        lines.push('', roleLabel(message.role) + t('：', ':'), message.content);
+        (message.changes || []).forEach(function (change) {
+          lines.push('  * ' + change);
+        });
+      });
+    }
+    return lines.join('\n');
+  };
+
+  begin.addEventListener('click', function () {
+    if (canAsk(lastDoctor)) ask('');
+  });
+  picker.addEventListener('change', function () {
+    signal('doctor-model?id=' + encodeURIComponent(picker.value));
+  });
+  id('doctor-stop').addEventListener('click', function () {
+    id('doctor-stop').disabled = true;
+    signal('doctor-cancel');
+  });
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (send.disabled) return;
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    ask(text);
+  });
+  // Enter sends and Shift+Enter breaks the line — except while an input
+  // method is composing, where Enter picks the candidate (Chinese, Japanese).
+  input.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) {
+      return;
+    }
+    event.preventDefault();
+    form.requestSubmit();
+  });
+  id('doctor-undo').addEventListener('click', function () {
+    signal('doctor-undo');
+  });
+  id('doctor-logs').addEventListener('click', function () {
+    signal('doctor-logs');
+  });
+  id('doctor-config').addEventListener('click', function () {
+    signal('doctor-config');
+  });
+})();

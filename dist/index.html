@@ -411,6 +411,7 @@
         filter: brightness(1.08);
       }
     </style>
+    <link rel="stylesheet" href="doctor.css">
   </head>
   <body>
     <main>
@@ -443,6 +444,36 @@
           <button id="error-copy"></button>
         </div>
         <p id="error-ask"></p>
+        <section id="doctor" hidden>
+          <header class="doctor-head">
+            <span class="doctor-spark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <h3 id="doctor-title"></h3>
+            <select id="doctor-model" hidden></select>
+          </header>
+          <p id="doctor-intro"></p>
+          <ul id="doctor-warnings" hidden></ul>
+          <div id="doctor-chat" role="log" aria-live="polite" hidden></div>
+          <div id="doctor-progress" role="status" hidden>
+            <span class="doctor-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span id="doctor-doing"></span>
+            <span id="doctor-elapsed"></span>
+            <button id="doctor-stop" class="link" type="button"></button>
+          </div>
+          <button id="doctor-start" class="primary" type="button"></button>
+          <p id="doctor-privacy"></p>
+          <form id="doctor-form" hidden>
+            <textarea id="doctor-input" rows="1" maxlength="4000"></textarea>
+            <button id="doctor-send" type="submit"></button>
+          </form>
+          <footer class="doctor-foot">
+            <span id="doctor-meta"></span>
+            <span class="doctor-links">
+              <button id="doctor-undo" class="link danger" type="button" hidden></button>
+              <button id="doctor-logs" class="link" type="button"></button>
+              <button id="doctor-config" class="link" type="button"></button>
+            </span>
+          </footer>
+        </section>
       </div>
     </main>
 
@@ -470,6 +501,7 @@
       </svg>
     </template>
 
+    <script src="doctor.js"></script>
     <script>
       (function () {
         // Which half of each pair to use; pushed in by Rust before this page
@@ -619,14 +651,16 @@
         copy.textContent = t('复制详情', 'Copy details');
         copy.addEventListener('click', function () {
           // What a bug report needs: which build, what failed, and the detail
-          // the Rust side sent.
+          // the Rust side sent — plus, where the repair doctor is on screen,
+          // its checks and conversation (see doctor.js).
+          var doctor = window.__dshDoctorReport ? window.__dshDoctorReport() : '';
           write(
             [
               ('dsh desktop ' + id('version').textContent).trim(),
               id('error-title').textContent,
               '',
               id('error-detail').textContent
-            ].join('\n'),
+            ].join('\n') + (doctor ? '\n\n' + doctor : ''),
             copy
           );
         });
