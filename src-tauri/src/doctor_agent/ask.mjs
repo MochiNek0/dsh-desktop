@@ -19,18 +19,24 @@ const MAX_RESULT = 12000
 async function attempt(models, model, context, options, budget) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), budget)
+  let result
   try {
-    return await models.completeSimple(model, context, { ...options, signal: controller.signal })
+    result = await models.completeSimple(model, context, { ...options, signal: controller.signal })
   } catch (error) {
-    return { stopReason: 'error', errorMessage: String(error?.message ?? error) }
+    result = { stopReason: 'error', errorMessage: String(error?.message ?? error) }
   } finally {
     clearTimeout(timer)
   }
+  // Cut by our own budget: the service may well have been reached and simply
+  // be slow, which is not the network's fault and not worth a second try.
+  if (controller.signal.aborted) return { ...result, stopReason: 'aborted', timedOut: true }
+  return result
 }
 
 function unreachable(result) {
-  return result.stopReason === 'aborted'
-    || (result.stopReason === 'error' && UNREACHABLE.test(result.errorMessage ?? ''))
+  return !result.timedOut
+    && (result.stopReason === 'aborted'
+      || (result.stopReason === 'error' && UNREACHABLE.test(result.errorMessage ?? '')))
 }
 
 function textOf(result) {
@@ -85,6 +91,12 @@ export async function diagnose(input, { models, model, providerId, route, apiKey
       await network.direct()
       via = 'direct'
       result = await attempt(models, model, context, options, CALL_BUDGET)
+    }
+    if (result.timedOut) {
+      throw new UserError(say(
+        `AI 服务（${model.id}）在 ${CALL_BUDGET / 1000} 秒内没有回答完一轮${via === 'proxy' ? `（经代理 ${network.proxy}）` : ''}。网络未必有问题：可能是模型太慢或服务繁忙。可以换一个更快的模型，或稍后重试。`,
+        `The AI service (${model.id}) did not finish a reply within ${CALL_BUDGET / 1000}s${via === 'proxy' ? ` (through the proxy ${network.proxy})` : ''}. The network is not necessarily at fault: the model may be slow or the service busy. Pick a faster model, or try again later.`,
+      ))
     }
     if (unreachable(result)) {
       throw new UserError(proxyFailed

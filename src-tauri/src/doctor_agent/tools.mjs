@@ -4,7 +4,7 @@
 // package; writing to DSH_HOME alone, outside node_modules. Secrets files are
 // never opened. Everything shown to the model is redacted first, and every
 // change is backed up into one folder that the app can put back in one click.
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -19,6 +19,8 @@ const MAX_HITS = 40
 const MAX_SCANNED = 4000
 const MAX_EDITS = 10
 const PLUGIN_TIMEOUT = 240000
+/** How long output may still arrive after a child exits, from a grandchild holding its pipes. */
+const EXIT_GRACE = 1000
 export const REDACTED = '<redacted>'
 
 /** Files that hold secrets, and the backups this module writes. */
@@ -77,6 +79,41 @@ async function real(path) {
     const parent = dirname(path)
     if (parent === path) return path
     return join(await real(parent), basename(path))
+  }
+}
+
+/**
+ * Kill a child and everything it started. `dsh plugin` runs pnpm or npm,
+ * which run their own children; killing only the first leaves them writing
+ * node_modules and the lock file after the run has been called off. The agent
+ * itself is in a process group of its own (see process.rs), so the app's
+ * cancel already takes all of this; this is for the agent's own time limit.
+ */
+function killTree(pid) {
+  if (!pid) return
+  if (WINDOWS) {
+    spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore' })
+    return
+  }
+  const children = new Map()
+  try {
+    for (const line of execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).split('\n')) {
+      const [child, parent] = line.trim().split(/\s+/).map(Number)
+      if (!child || !parent) continue
+      if (!children.has(parent)) children.set(parent, [])
+      children.get(parent).push(child)
+    }
+  } catch {}
+  const all = []
+  const walk = id => {
+    all.push(id)
+    for (const child of children.get(id) ?? []) walk(child)
+  }
+  walk(pid)
+  for (const id of all) {
+    try {
+      process.kill(id, 'SIGKILL')
+    } catch {}
   }
 }
 
@@ -143,13 +180,43 @@ class Backup {
     }
   }
 
+  /**
+   * Whether the files backed up since entry `mark` are still as they were
+   * backed up: a command that failed before touching them changed nothing.
+   */
+  async unchangedSince(mark) {
+    for (const entry of this.entries.slice(mark)) {
+      if (entry.action === 'create') {
+        if (await stat(entry.path).then(() => true, () => false)) return false
+        continue
+      }
+      const now = await readFile(entry.path).catch(() => undefined)
+      const was = await readFile(join(this.dir, entry.saved)).catch(() => undefined)
+      if (!now || !was || !now.equals(was)) return false
+    }
+    return true
+  }
+
+  /** Forget the entries since `mark`, as if they had never been backed up. */
+  async dropSince(mark, reinstall) {
+    for (const entry of this.entries.splice(mark)) {
+      if (entry.saved) await rm(join(this.dir, entry.saved), { force: true })
+    }
+    this.reinstall = reinstall
+    await this.flush()
+  }
+
   async note(change) {
     this.changes.push(change)
     await this.flush()
   }
 
   async flush() {
-    if (!this.entries.length) return
+    if (!this.entries.length) {
+      // Nothing left to undo: no manifest, so the app sees no change.
+      await rm(join(this.dir, 'manifest.json'), { force: true })
+      return
+    }
     await this.ready()
     await writeFile(join(this.dir, 'manifest.json'), JSON.stringify({
       version: 1,
@@ -376,6 +443,10 @@ export function createTools({ dshHome, dshRoot, profileDir, profile, backupDir, 
     const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.dsh
     if (!bin) throw new Refused('this dsh has no command-line entry')
 
+    // Backed up and written down before the command runs, so a run cancelled
+    // half way through the install can still be undone.
+    const mark = backup.entries.length
+    const reinstallBefore = backup.reinstall
     for (const file of ['package.json', 'pnpm-lock.yaml', 'cordis.yml', 'cordis.patch.yml']) {
       if (await stat(join(profileDir, file)).then(s => s.isFile(), () => false)) await backup.keep(join(profileDir, file))
     }
@@ -386,18 +457,39 @@ export function createTools({ dshHome, dshRoot, profileDir, profile, backupDir, 
       action === 'remove' ? `Remove plugin ${name}` : `Reinstall plugin ${spec}`,
     )
     const args = [join(dshRoot, bin), 'plugin', '--profile', profile, action === 'remove' ? 'remove' : 'add', spec]
-    const result = await new Promise(done => {
+    const result = await new Promise(resolve => {
       const child = spawn(process.execPath, args, { cwd: profileDir, env: process.env, windowsHide: true })
       let output = ''
+      let settled = false
       const keep = chunk => { output = (output + chunk).slice(-6000) }
       child.stdout.on('data', keep)
       child.stderr.on('data', keep)
-      const timer = setTimeout(() => child.kill(), PLUGIN_TIMEOUT)
-      child.on('error', error => { clearTimeout(timer); done({ code: -1, output: String(error.message) }) })
-      child.on('close', code => { clearTimeout(timer); done({ code, output }) })
+      const timer = setTimeout(() => killTree(child.pid), PLUGIN_TIMEOUT)
+      const done = result => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(result)
+      }
+      child.on('error', error => done({ code: -1, output: String(error.message) }))
+      // 'close' waits for the pipes, which a grandchild can hold open after the
+      // command itself has exited; 'exit' is the command ending.
+      child.on('exit', code => {
+        setTimeout(() => done({ code: code ?? -1, output }), EXIT_GRACE)
+      })
+      child.on('close', code => done({ code: code ?? -1, output }))
     })
     if (result.code !== 0) {
-      return JSON.stringify({ done: false, exitCode: result.code, output: redact(result.output).slice(-2500) })
+      const changed = !(await backup.unchangedSince(mark))
+      if (changed) {
+        await backup.note(say(
+          `插件命令失败（退出码 ${result.code}），但已改动 profile 的插件文件`,
+          `The plugin command failed (exit code ${result.code}) after changing the profile's plugin files`,
+        ))
+      } else {
+        await backup.dropSince(mark, reinstallBefore)
+      }
+      return JSON.stringify({ done: false, exitCode: result.code, filesChanged: changed, output: redact(result.output).slice(-2500) })
     }
     await backup.note(action === 'remove'
       ? say(`移除了插件 ${name}`, `Removed plugin ${name}`)

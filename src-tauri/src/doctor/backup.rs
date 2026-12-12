@@ -77,7 +77,14 @@ pub fn undo(dir: &Path, dsh_home: &Path) -> Result<Undone, String> {
                     continue;
                 }
                 if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        t!(
+                            "无法恢复 {}：{}",
+                            "Could not restore {}: {}",
+                            path.display(),
+                            error
+                        )
+                    })?;
                 }
                 std::fs::copy(dir.join(saved), &path).map_err(|error| {
                     t!(
@@ -113,16 +120,34 @@ pub fn undo(dir: &Path, dsh_home: &Path) -> Result<Undone, String> {
     })
 }
 
-/// Whether `path` is under `home`, judged on its folder's real location so a
-/// `..` or a link cannot step outside.
+/// Whether `path` is under `home`, judged on its real location so a `..` or a
+/// link cannot step outside. A path whose folders are gone — removed since the
+/// repair — is judged on the nearest folder that is still there, so that undo
+/// can make them again rather than skip the file.
 fn inside(home: &Path, path: &Path) -> bool {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
         return false;
+    }
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(_) => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return false;
+                };
+                missing.push(name);
+                existing = parent;
+            }
+        }
     };
-    let Ok(parent) = parent.canonicalize() else {
-        return false;
-    };
-    name != ".." && parent.join(name).starts_with(home)
+    let real = missing.iter().rev().fold(real, |path, name| path.join(name));
+    real.starts_with(home)
 }
 
 #[cfg(test)]
@@ -174,6 +199,28 @@ mod tests {
         assert!(changes(&run).is_empty(), "undone once");
         assert!(undo(&run, &home).is_err());
         let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn puts_back_a_file_whose_folder_was_removed() {
+        let home = scratch("gone");
+        let run = home.join("doctor-backups").join("1");
+        std::fs::create_dir_all(&run).unwrap();
+        let config = home.join("profiles").join("web").join("cordis.yml");
+        std::fs::write(run.join("1-cordis.yml"), "before").unwrap();
+        std::fs::write(
+            run.join(MANIFEST),
+            serde_json::json!({
+                "entries": [{"path": config, "action": "restore", "saved": "1-cordis.yml"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let undone = undo(&run, &home).unwrap();
+        assert_eq!(undone.files, 1);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "before");
         let _ = std::fs::remove_dir_all(home);
     }
 }

@@ -139,7 +139,7 @@ pub fn input(app: &AppHandle, dsh: &crate::dsh::Install, request: Request) -> Va
                 "detail": redact_user_paths(&request.detail),
             },
             "context": request.context,
-            "proxyChecks": proxy::checks(),
+            "proxyChecks": proxy::checks(&dsh_home),
             "availableActions": request.actions,
             "previousAttempt": request.previous,
         },

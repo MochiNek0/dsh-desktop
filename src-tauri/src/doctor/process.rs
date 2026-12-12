@@ -159,6 +159,11 @@ fn run_node(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     command.creation_flags(crate::server::CREATE_NO_WINDOW);
+    // A group of its own, so a cancel or a timeout takes the plugin install it
+    // may be running — `dsh plugin` and the pnpm or npm under it — and not
+    // only the agent. On Windows `kill_tree` walks the tree instead.
+    #[cfg(unix)]
+    crate::server::group_leader(&mut command);
 
     let mut child = command.spawn().map_err(|error| {
         t!(
@@ -174,8 +179,7 @@ fn run_node(
     let stderr = drain(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(error) = stdin.write_all(input.as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::server::kill_tree(&mut child);
             return Err(t!(
                 "无法向 Doctor 发送诊断：{}",
                 "Could not hand the diagnostics to Doctor: {}",
@@ -203,13 +207,11 @@ fn run_node(
             break status;
         }
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::server::kill_tree(&mut child);
             return Err(CANCELLED.into());
         }
         if started.elapsed() > kind.timeout() {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::server::kill_tree(&mut child);
             return Err(t!(
                 "AI 诊断超时。请检查网络后重试。",
                 "The AI diagnosis timed out. Check the network and try again."

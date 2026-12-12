@@ -74,9 +74,16 @@ struct State {
     default_model: Option<String>,
     /// The picker's choice. Survives [`clear`]: it is the user's, not the failure's.
     choice: Option<String>,
-    /// The backup of the last repair that changed something, until undone or
-    /// dsh comes up. Survives [`clear`].
-    undo: Option<PathBuf>,
+    /// The backups of the repairs that changed something, newest last, until
+    /// undone or dsh comes up. Each undo puts back the newest one, so repairs
+    /// that touched the same file come apart in order. Survives [`clear`].
+    undo: Vec<PathBuf>,
+    /// An undo is running. It cannot be cancelled: it is itself the way back,
+    /// and stopping it half way would leave the profile half restored.
+    undoing: bool,
+    /// A repair that was still running when dsh was restarted. It is left to
+    /// finish rather than killed between two edits; see [`clear`].
+    detached: Option<Detached>,
     /// A repair the user pressed that restarted dsh, with the conversation that
     /// led to it. Survives [`clear`]; ended by [`recovered`] or the next failure.
     attempt: Option<Attempt>,
@@ -97,6 +104,13 @@ struct Failure {
     fix: bool,
     /// What was tried before this failure, if anything, as the model sees it.
     previous: Option<Value>,
+}
+
+struct Detached {
+    /// The generation the repair was started under.
+    generation: u64,
+    /// The conversation that led to it, which the restart took off the card.
+    messages: Vec<Message>,
 }
 
 struct Attempt {
@@ -259,14 +273,33 @@ pub fn record_failure(
     });
 }
 
-/// Invalidate an outstanding request when dsh is being started or stopped. A
-/// repair in flight is kept: this is exactly the stop it asked for.
+/// Invalidate an outstanding request when dsh is being started or stopped.
+///
+/// A diagnosis in flight is stopped. A repair in flight is not: killing it
+/// between two edits, or in the middle of a plugin install, would leave the
+/// profile half changed. It is detached instead and finishes on its own; what
+/// it changed then reaches the next card (see [`finish_detached`]).
 pub fn clear(app: &AppHandle) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
+    let running = state.generation;
     state.generation = state.generation.wrapping_add(1);
     state.episode = state.episode.wrapping_add(1);
-    stop_request(&mut state);
+    if state.busy && state.repairing {
+        // Dropped without being set: the run keeps its own handle, so only its
+        // time limit still applies.
+        state.cancel = None;
+        state.busy = false;
+        state.repairing = false;
+        state.steps.clear();
+        let messages = std::mem::take(&mut state.messages);
+        state.detached = Some(Detached {
+            generation: running,
+            messages,
+        });
+    } else {
+        stop_request(&mut state);
+    }
     state.failure = None;
     state.messages.clear();
     state.checks.clear();
@@ -292,6 +325,7 @@ fn stop_request(state: &mut State) {
 pub fn cancel(app: &AppHandle) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
+    // An undo keeps `busy` clear, so it is never cancelled here.
     if !state.busy || state.failure.is_none() {
         return;
     }
@@ -303,8 +337,8 @@ pub fn cancel(app: &AppHandle) {
     let mut message = Message::new(Role::Error, t!("已取消。", "Cancelled.").to_string());
     // A repair cut short may already have changed something.
     if repairing {
-        if let Some(dir) = state.undo.clone() {
-            message.changes = backup::changes(&dir);
+        if let Some(dir) = state.undo.last() {
+            message.changes = backup::changes(dir);
         }
     }
     push_message(&mut state, message);
@@ -321,7 +355,7 @@ pub fn recovered(app: &AppHandle) {
     if let Some(attempt) = state.attempt.take() {
         eprintln!("dsh-desktop: dsh came up after the doctor's \"{}\"", attempt.label);
     }
-    if let Some(dir) = state.undo.take() {
+    for dir in state.undo.drain(..) {
         eprintln!("dsh-desktop: the doctor's changes are backed up in {}", dir.display());
     }
 }
@@ -342,7 +376,7 @@ pub fn ask(app: &AppHandle, prompt: String) {
 pub fn choose(app: &AppHandle, id: &str) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
-    if state.busy {
+    if occupied(&state) {
         return;
     }
     if id.is_empty() {
@@ -360,7 +394,7 @@ pub fn choose(app: &AppHandle, id: &str) {
 fn start(app: &AppHandle, prompt: String, repair: bool) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
-    if state.failure.is_none() || state.busy || state.blocked.is_some() {
+    if state.failure.is_none() || occupied(&state) || state.blocked.is_some() {
         return;
     }
     state.generation = state.generation.wrapping_add(1);
@@ -372,7 +406,7 @@ fn start(app: &AppHandle, prompt: String, repair: bool) {
     let backup_dir = repair.then(|| backup::folder(&crate::plugins::dsh_home()));
     if let Some(dir) = &backup_dir {
         // Known before the run ends, so a cancelled repair can still be undone.
-        state.undo = Some(dir.clone());
+        state.undo.push(dir.clone());
     }
     let cancel = Arc::new(AtomicBool::new(false));
     state.cancel = Some(cancel.clone());
@@ -402,8 +436,18 @@ fn start(app: &AppHandle, prompt: String, repair: bool) {
 
         let doctor = app.state::<Doctor>();
         let mut state = doctor.inner.lock().unwrap();
-        if repair && changes.is_empty() && state.undo == backup_dir {
-            state.undo = None;
+        if let (Some(dir), true) = (&backup_dir, changes.is_empty()) {
+            // Nothing to undo; the backups of earlier repairs stay on offer.
+            state.undo.retain(|kept| kept != dir);
+        }
+        if state
+            .detached
+            .as_ref()
+            .is_some_and(|detached| detached.generation == generation)
+        {
+            let detached = state.detached.take().expect("checked above");
+            finish_detached(&app, state, detached, result, changes);
+            return;
         }
         if state.generation != generation || state.failure.is_none() {
             return;
@@ -496,7 +540,7 @@ pub fn act(app: &AppHandle, id: &str, plugin: Option<&str>) {
     let Some(failure) = &state.failure else {
         return;
     };
-    if state.busy || !offer(app, failure, true).allows(&repair) {
+    if occupied(&state) || !offer(app, failure, true).allows(&repair) {
         return;
     }
     if repair == Repair::AutoFix {
@@ -515,19 +559,18 @@ pub fn act(app: &AppHandle, id: &str, plugin: Option<&str>) {
     repair.perform(app);
 }
 
-/// The card's undo link: put back everything the last repair changed.
+/// The card's undo link: put back everything the newest repair changed.
 pub fn undo(app: &AppHandle) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
-    if state.busy || state.failure.is_none() {
+    if occupied(&state) || state.failure.is_none() {
         return;
     }
-    let Some(dir) = state.undo.take() else {
+    let Some(dir) = state.undo.pop() else {
         return;
     };
-    state.generation = state.generation.wrapping_add(1);
-    let generation = state.generation;
-    state.busy = true;
+    let episode = state.episode;
+    state.undoing = true;
     state.steps = vec![t!("正在撤销修改", "Undoing the changes").to_string()];
     let first = render(&state);
     drop(state);
@@ -543,13 +586,12 @@ pub fn undo(app: &AppHandle) {
         });
         let doctor = app.state::<Doctor>();
         let mut state = doctor.inner.lock().unwrap();
-        if state.generation != generation {
-            return;
+        state.undoing = false;
+        if !state.busy {
+            state.steps.clear();
         }
-        state.busy = false;
-        state.steps.clear();
         let message = match result {
-            Ok(undone) => Message::new(
+            Ok(undone) if state.undo.is_empty() => Message::new(
                 Role::Note,
                 t!(
                     "已撤销 AI 的修改（恢复了 {} 个文件）。可以点「重启 dsh」再试一次。",
@@ -557,13 +599,27 @@ pub fn undo(app: &AppHandle) {
                     undone.files
                 ),
             ),
+            Ok(undone) => Message::new(
+                Role::Note,
+                t!(
+                    "已撤销 AI 最近一次的修改（恢复了 {} 个文件）。还可以再撤销更早的一次修复，或点「重启 dsh」再试一次。",
+                    "The AI's latest changes are undone ({} files restored). Undo again for the earlier repair, or press \"Restart dsh\" to try again.",
+                    undone.files
+                ),
+            ),
             Err(error) => {
-                // Not undone: keep the backup on offer.
-                state.undo = Some(dir);
+                // Not undone: keep the backup on offer, whatever happened to
+                // the card in the meantime.
+                state.undo.push(dir);
                 Message::new(Role::Error, redact::redact_user_paths(&error))
             }
         };
-        push_message(&mut state, message);
+        if state.failure.is_none() {
+            return;
+        }
+        if state.episode == episode {
+            push_message(&mut state, message);
+        }
         let next = render(&state);
         drop(state);
         push(&app, &next);
@@ -617,6 +673,67 @@ fn offer(app: &AppHandle, failure: &Failure, auto_fix: bool) -> Offer {
         fix: failure.fix,
         auto_fix,
     }
+}
+
+/// Whether something is running that a new request, undo or button would race.
+fn occupied(state: &State) -> bool {
+    state.busy || state.undoing || state.detached.is_some()
+}
+
+/// A repair detached by a restart (see [`clear`]) has ended. What it changed
+/// goes where the user will see it: on the card if dsh has already failed
+/// again, or else on to the next failure as an attempt.
+fn finish_detached(
+    app: &AppHandle,
+    mut state: std::sync::MutexGuard<'_, State>,
+    detached: Detached,
+    result: Result<(process::Answer, Offer), String>,
+    changes: Vec<String>,
+) {
+    if !changes.is_empty() {
+        let previous = json!({
+            "id": "auto-fix",
+            "changes": changes,
+            "thenPressed": Repair::Restart.id(),
+        });
+        let mut message = match result {
+            Ok((answer, offer)) => {
+                Message::new(Role::Assistant, actions::split(&answer.text, &offer).0)
+            }
+            Err(error) => Message::new(Role::Error, redact::redact_user_paths(&error)),
+        };
+        message.changes = changes;
+        if let Some(failure) = state.failure.as_mut() {
+            // dsh already failed again, maybe before these changes were done.
+            if failure.previous.is_none() {
+                failure.previous = Some(previous);
+            }
+            let mut note = Message::new(
+                Role::Note,
+                t!(
+                    "重启 dsh 之前开始的 AI 修复刚刚完成，改动如下。可以撤销，或点「重启 dsh」验证。",
+                    "The AI repair that was running when dsh restarted has just finished, with the changes below. Undo them, or press \"Restart dsh\" to check them."
+                )
+                .to_string(),
+            );
+            note.changes = message.changes;
+            push_message(&mut state, note);
+        } else if state.attempt.is_none() {
+            let mut messages = detached.messages;
+            messages.push(message);
+            state.attempt = Some(Attempt {
+                label: t!("AI 修复", "the AI's repair").to_string(),
+                previous,
+                messages,
+            });
+        }
+    }
+    if state.failure.is_none() {
+        return;
+    }
+    let next = render(&state);
+    drop(state);
+    push(app, &next);
 }
 
 fn push_message(state: &mut State, message: Message) {
@@ -778,11 +895,20 @@ fn view(state: &State) -> Value {
             "steps": message.steps,
             "changes": message.changes,
         })).collect::<Vec<_>>(),
-        "busy": state.busy,
-        "repairing": state.repairing,
-        "steps": state.steps,
+        "busy": occupied(state),
+        "cancellable": state.busy,
+        "repairing": state.repairing || state.detached.is_some(),
+        "steps": if state.detached.is_some() && !state.busy && !state.undoing {
+            vec![t!(
+                "上一次 AI 修复仍在进行，完成后才能继续",
+                "The previous AI repair is still running; wait for it to finish"
+            )
+            .to_string()]
+        } else {
+            state.steps.clone()
+        },
         "restarting": state.restarting,
-        "canUndo": state.undo.is_some() && !state.busy && !state.restarting,
+        "canUndo": !state.undo.is_empty() && !occupied(state) && !state.restarting,
         "models": state.models.iter().map(|model| json!({
             "id": model["id"],
             "name": model["name"],
@@ -893,12 +1019,43 @@ mod tests {
             failure: Some(failure()),
             messages: vec![answer],
             restarting: true,
-            undo: Some(PathBuf::from("backup")),
+            undo: vec![PathBuf::from("backup")],
             ..State::default()
         };
         let view = view(&state);
         assert_eq!(view["messages"][0]["actions"], json!([]));
         assert_eq!(view["messages"][0]["changes"][0], "edited a");
         assert_eq!(view["canUndo"], false);
+    }
+
+    #[test]
+    fn an_undo_in_flight_cannot_be_cancelled_or_raced() {
+        let state = State {
+            failure: Some(failure()),
+            undoing: true,
+            undo: vec![PathBuf::from("older")],
+            ..State::default()
+        };
+        assert!(occupied(&state));
+        let view = view(&state);
+        assert_eq!(view["busy"], true);
+        assert_eq!(view["cancellable"], false);
+        assert_eq!(view["canUndo"], false);
+    }
+
+    #[test]
+    fn a_detached_repair_holds_off_the_next_one() {
+        let state = State {
+            failure: Some(failure()),
+            detached: Some(Detached {
+                generation: 1,
+                messages: Vec::new(),
+            }),
+            ..State::default()
+        };
+        assert!(occupied(&state));
+        let view = view(&state);
+        assert_eq!(view["cancellable"], false);
+        assert_eq!(view["steps"].as_array().unwrap().len(), 1);
     }
 }

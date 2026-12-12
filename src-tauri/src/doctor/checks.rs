@@ -137,7 +137,7 @@ pub fn collect(app: &AppHandle) -> Collected {
         profile_check.into_json(),
         plugin_check.into_json(),
     ];
-    checks.extend(proxy::checks());
+    checks.extend(proxy::checks(&crate::plugins::dsh_home()));
     Collected { checks, blocked }
 }
 

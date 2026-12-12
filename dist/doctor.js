@@ -242,7 +242,8 @@
           ? t('正在准备修复', 'Getting ready to repair')
           : t('正在连接 AI', 'Connecting to the AI');
     id('doctor-doing').textContent = doing;
-    id('doctor-stop').hidden = !view.busy;
+    // An undo, or a repair left running across a restart, cannot be stopped.
+    id('doctor-stop').hidden = !view.busy || view.cancellable === false;
     id('doctor-stop').disabled = false;
     id('doctor-stop').textContent = t('取消', 'Cancel');
     tick();

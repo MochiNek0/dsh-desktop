@@ -8,6 +8,14 @@
 //! (TUN or "enhanced" mode). The checks say exactly that and no more: a startup
 //! failure is rarely about the network, and a warning here sends people
 //! looking in the wrong place.
+//!
+//! The variables are read the way dsh and the agent get them, not off this
+//! app's own environment: the login shell's (see `login_env`), and under them
+//! `$DSH_HOME/.env`, which dsh's proxy package also reads. An app opened from
+//! Finder has neither in its own environment.
+
+use std::collections::HashMap;
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -16,7 +24,56 @@ use super::checks::check;
 use super::command::output;
 use super::redact::{redact, sanitize_endpoint};
 
-pub fn checks() -> Vec<Value> {
+/// Where a proxy variable came from, as the check names it.
+fn lookup(name: &str, dotenv: &HashMap<String, String>) -> Option<(String, String)> {
+    // A variable set in the environment wins over the file, even set empty,
+    // the way the agent merges them.
+    match crate::login_env::var(name) {
+        Some(value) => Some((name.to_string(), value)),
+        None => dotenv
+            .get(name)
+            .map(|value| (format!("{name} (.env)"), value.clone())),
+    }
+    .filter(|(_, value)| !value.trim().is_empty())
+}
+
+/// `$DSH_HOME/.env`, read as the agent reads it: `NAME=value` lines, an
+/// optional `export`, one pair of surrounding quotes taken off.
+fn read_dotenv(dsh_home: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(dsh_home.join(".env"))
+        .map(|text| parse_dotenv(&text))
+        .unwrap_or_default()
+}
+
+fn parse_dotenv(text: &str) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            continue;
+        }
+        let value = value.trim();
+        let quoted = value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')));
+        let value = if quoted { &value[1..value.len() - 1] } else { value };
+        values.insert(name.to_string(), value.to_string());
+    }
+    values
+}
+
+pub fn checks(dsh_home: &Path) -> Vec<Value> {
+    let dotenv = read_dotenv(dsh_home);
     let mut checks = Vec::new();
     for name in [
         "HTTPS_PROXY",
@@ -26,10 +83,7 @@ pub fn checks() -> Vec<Value> {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        let Some(value) = std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-        else {
+        let Some((name, value)) = lookup(name, &dotenv) else {
             continue;
         };
         let lowered = value.trim().to_ascii_lowercase();
@@ -62,17 +116,15 @@ pub fn checks() -> Vec<Value> {
             .into_json(),
         );
     }
-    if let Ok(value) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
-        if !value.trim().is_empty() {
-            checks.push(
-                check(
-                    "info",
-                    t!("代理例外", "Proxy exceptions"),
-                    format!("NO_PROXY={}", redact(&value)),
-                )
-                .into_json(),
-            );
-        }
+    if let Some((name, value)) = lookup("NO_PROXY", &dotenv).or_else(|| lookup("no_proxy", &dotenv)) {
+        checks.push(
+            check(
+                "info",
+                t!("代理例外", "Proxy exceptions"),
+                format!("{name}={}", redact(&value)),
+            )
+            .into_json(),
+        );
     }
     if system_proxy_on() {
         checks.push(
@@ -136,4 +188,19 @@ fn system_proxy_on() -> bool {
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn system_proxy_on() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_dotenv_the_way_the_agent_does() {
+        let values = parse_dotenv(
+            "# comment\nexport HTTPS_PROXY=\"http://127.0.0.1:7890\"\nNO_PROXY = 'localhost'\n1BAD=x\nnot a pair\n",
+        );
+        assert_eq!(values["HTTPS_PROXY"], "http://127.0.0.1:7890");
+        assert_eq!(values["NO_PROXY"], "localhost");
+        assert_eq!(values.len(), 2);
+    }
 }
