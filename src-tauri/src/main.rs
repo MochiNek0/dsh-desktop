@@ -25,6 +25,7 @@ mod placement;
 mod plugins;
 mod recent;
 mod remote;
+mod scrollbars;
 mod server;
 mod settings;
 mod setup;
@@ -391,6 +392,8 @@ fn build_window(
         // interception off and let the HTML5 events through.
         .disable_drag_drop_handler()
         .initialization_script(controls::script())
+        // Thin, vertical-only scrollbars that show while scrolling; see `scrollbars`.
+        .initialization_script(scrollbars::script())
         // Turns the page's own `Notification` calls into real ones.
         .initialization_script(notify::script())
         // The plugin panel, drawn over whatever page is showing when it is
