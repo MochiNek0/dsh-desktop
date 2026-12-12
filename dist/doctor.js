@@ -24,6 +24,10 @@
   var send = id('doctor-send');
   var form = id('doctor-form');
   var picker = id('doctor-model');
+  var pickerBox = id('doctor-picker');
+  var menu = id('doctor-menu');
+  var keyForm = id('doctor-key');
+  var keyInput = id('doctor-key-input');
   var begin = id('doctor-start');
   var progress = id('doctor-progress');
 
@@ -33,6 +37,10 @@
   // Which answers' step lists are open, by position, so a redraw while the
   // next run streams in does not fold them away.
   var openSteps = {};
+  // How many messages the last render drew, so a new one is scrolled to.
+  var drawn = 0;
+  // The key form, opened from the picker rather than asked for by Rust.
+  var keyWanted = false;
 
   id('doctor-title').textContent = t('AI 修复', 'AI repair');
   id('doctor-intro').textContent = t(
@@ -50,6 +58,17 @@
   id('doctor-logs').textContent = t('日志', 'Logs');
   id('doctor-config').textContent = t('配置', 'Config');
   picker.title = t('诊断用的模型', 'Model used for the diagnosis');
+  id('doctor-key-title').textContent = t(
+    '填入 DeepSeek API Key，用 DeepSeek 来诊断和修复',
+    'Enter a DeepSeek API key to diagnose and repair with DeepSeek'
+  );
+  keyInput.placeholder = 'sk-…';
+  id('doctor-key-use').textContent = t('使用', 'Use');
+  id('doctor-key-cancel').textContent = t('取消', 'Cancel');
+  id('doctor-key-note').textContent = t(
+    '只保存在内存里，用于这次修复，退出应用即丢弃，不会写入 dsh 的配置。',
+    'Kept in memory for this repair only, gone when the app quits, and never written into dsh\'s settings.'
+  );
 
   function ask(text) {
     signal('doctor-ask?text=' + encodeURIComponent(text));
@@ -97,39 +116,118 @@
     input.disabled = !ready;
 
     renderPicker(view);
+    renderKey(view);
     renderWarnings(view);
     renderChat(view, messages);
     renderProgress(view);
     renderFoot(view);
   }
 
-  // dsh's default first, then every configured model by provider. Hidden
-  // until the list arrives, and when there is nothing to choose between.
+  // Asked for by Rust when no model could be found, or opened from the picker.
+  function renderKey(view) {
+    var show = (!!view.needsKey || keyWanted) && !view.busy && !view.restarting && !view.blocked;
+    var opening = show && keyForm.hidden;
+    keyForm.hidden = !show;
+    id('doctor-key-cancel').hidden = !!view.needsKey && !keyWanted;
+    if (opening) {
+      keyInput.value = '';
+      setTimeout(function () {
+        keyForm.scrollIntoView({ block: 'nearest' });
+        keyInput.focus();
+      }, 0);
+    }
+  }
+
+  // dsh's default first, then every configured model by provider, then the
+  // DeepSeek key. A button and a menu drawn like the rest of the app; the
+  // menu is only rebuilt when what it lists changes, so it stays open across
+  // the redraws a running request brings.
   function renderPicker(view) {
     var models = view.models || [];
-    picker.hidden = models.length < 2;
+    pickerBox.hidden = !!view.blocked || !!view.checking;
     picker.disabled = !!view.busy || !!view.restarting;
-    var key = JSON.stringify([models, view.defaultModel]);
-    if (picker.dataset.key !== key) {
-      picker.dataset.key = key;
-      picker.textContent = '';
-      var def = el('option', '', t('dsh 默认', 'dsh default') + (view.defaultModel ? '（' + short(view.defaultModel) + '）' : ''));
-      def.value = '';
-      picker.appendChild(def);
-      var groups = {};
-      models.forEach(function (model) {
-        var group = groups[model.group];
-        if (!group) {
-          group = groups[model.group] = el('optgroup');
-          group.label = model.group;
-          picker.appendChild(group);
-        }
-        var option = el('option', '', model.name);
-        option.value = model.id;
-        group.appendChild(option);
-      });
+    if (picker.disabled) closeMenu();
+    id('doctor-model-label').textContent = pickedLabel(view, models);
+    var key = JSON.stringify([models, view.defaultModel, view.choice || '', !!view.hasKey]);
+    if (menu.dataset.key === key) return;
+    menu.dataset.key = key;
+    menu.textContent = '';
+    if (models.length || view.defaultModel) {
+      menu.appendChild(menuItem(defaultLabel(view), '', !view.choice));
     }
-    picker.value = view.choice || '';
+    var group = null;
+    models.forEach(function (model) {
+      if (model.group !== group) {
+        group = model.group;
+        menu.appendChild(el('div', 'doctor-menu-group', group));
+      }
+      menu.appendChild(menuItem(model.name, model.id, view.choice === model.id));
+    });
+    if (menu.childNodes.length) menu.appendChild(el('div', 'doctor-menu-rule'));
+    if (view.hasKey) {
+      menu.appendChild(menuItem(t('DeepSeek（你填入的 API Key）', 'DeepSeek (your API key)'), view.keyChoice, view.choice === view.keyChoice));
+    }
+    var change = menuItem(view.hasKey ? t('更换 DeepSeek API Key…', 'Change the DeepSeek API key…') : t('填入 DeepSeek API Key…', 'Enter a DeepSeek API key…'), null, false);
+    change.classList.add('action');
+    menu.appendChild(change);
+  }
+
+  function defaultLabel(view) {
+    return t('dsh 默认', 'dsh default') + (view.defaultModel ? t('（', ' (') + short(view.defaultModel) + t('）', ')') : '');
+  }
+
+  function pickedLabel(view, models) {
+    if (view.choice && view.choice === view.keyChoice) return t('DeepSeek · API Key', 'DeepSeek · API key');
+    for (var i = 0; i < models.length; i++) {
+      if (models[i].id === view.choice) return models[i].name;
+    }
+    if (models.length || view.defaultModel) return defaultLabel(view);
+    return t('选择模型', 'Pick a model');
+  }
+
+  // `value` null is the key entry rather than a model.
+  function menuItem(text, value, selected) {
+    var item = el('button', 'doctor-menu-item' + (selected ? ' selected' : ''));
+    item.type = 'button';
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', selected ? 'true' : 'false');
+    item.appendChild(el('span', '', text));
+    item.addEventListener('click', function () {
+      closeMenu();
+      if (value === null) {
+        keyWanted = true;
+        if (lastDoctor) render(lastDoctor);
+        return;
+      }
+      signal('doctor-model?id=' + encodeURIComponent(value));
+    });
+    return item;
+  }
+
+  function openMenu() {
+    if (picker.disabled || !menu.childNodes.length) return;
+    menu.hidden = false;
+    picker.setAttribute('aria-expanded', 'true');
+    // Opens upward when the window has more room above the button than below.
+    menu.classList.remove('up');
+    var box = picker.getBoundingClientRect();
+    var below = window.innerHeight - box.bottom;
+    if (below < Math.min(menu.scrollHeight, 300) + 12 && box.top > below) menu.classList.add('up');
+    var current = menu.querySelector('.selected') || menu.querySelector('.doctor-menu-item');
+    if (current) current.focus();
+  }
+
+  function closeMenu() {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    picker.setAttribute('aria-expanded', 'false');
+  }
+
+  function moveFocus(step) {
+    var items = Array.prototype.slice.call(menu.querySelectorAll('.doctor-menu-item'));
+    var at = items.indexOf(document.activeElement);
+    var next = items[(at + step + items.length) % items.length];
+    if (next) next.focus();
   }
 
   function short(modelId) {
@@ -202,7 +300,15 @@
       chat.appendChild(row);
     });
     chat.hidden = !messages.length;
-    chat.scrollTop = chat.scrollHeight;
+    // The page scrolls rather than the conversation: bring a new message's
+    // top into view, so a long answer is read from its start.
+    if (messages.length > drawn && chat.lastChild) {
+      var newest = chat.lastChild;
+      setTimeout(function () {
+        newest.scrollIntoView({ block: 'nearest' });
+      }, 0);
+    }
+    drawn = messages.length;
   }
 
   // What the agent looked at, folded: the answer is what matters, the trail
@@ -380,8 +486,41 @@
   begin.addEventListener('click', function () {
     if (canAsk(lastDoctor)) ask('');
   });
-  picker.addEventListener('change', function () {
-    signal('doctor-model?id=' + encodeURIComponent(picker.value));
+  picker.addEventListener('click', function () {
+    if (menu.hidden) openMenu();
+    else closeMenu();
+  });
+  menu.addEventListener('keydown', function (event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveFocus(event.key === 'ArrowDown' ? 1 : -1);
+    } else if (event.key === 'Escape' || event.key === 'Tab') {
+      closeMenu();
+      picker.focus();
+    }
+  });
+  picker.addEventListener('keydown', function (event) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      openMenu();
+    }
+  });
+  document.addEventListener('mousedown', function (event) {
+    if (!pickerBox.contains(event.target)) closeMenu();
+  });
+  window.addEventListener('blur', closeMenu);
+  keyForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var key = keyInput.value.trim();
+    if (!key) return;
+    keyInput.value = '';
+    keyWanted = false;
+    signal('doctor-key?key=' + encodeURIComponent(key));
+  });
+  id('doctor-key-cancel').addEventListener('click', function () {
+    keyWanted = false;
+    keyInput.value = '';
+    if (lastDoctor) render(lastDoctor);
   });
   id('doctor-stop').addEventListener('click', function () {
     id('doctor-stop').disabled = true;

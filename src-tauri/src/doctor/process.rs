@@ -37,6 +37,9 @@ impl Kind {
 const STDERR_TAIL: usize = 800;
 /// What a cancelled run answers; the caller has already moved on and drops it.
 pub const CANCELLED: &str = "cancelled";
+/// Put before the error of a run that found no model to use, so the card can
+/// offer to take a DeepSeek key instead. Stripped by the caller.
+pub const NO_MODEL: &str = "\u{0}no-model\u{0}";
 const ASSETS: [(&str, &str); 9] = [
     ("main.mjs", include_str!("../doctor_agent/main.mjs")),
     ("i18n.mjs", include_str!("../doctor_agent/i18n.mjs")),
@@ -242,11 +245,14 @@ fn run_node(
         return Err(if printed { error } else { with_stderr(error, &stderr) });
     };
     if result.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(result
+        let error = result
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or(t!("AI 诊断失败。", "The AI diagnosis failed."))
-            .to_string());
+            .unwrap_or(t!("AI 诊断失败。", "The AI diagnosis failed."));
+        if result.get("code").and_then(Value::as_str) == Some("no-model") {
+            return Err(format!("{NO_MODEL}{error}"));
+        }
+        return Err(error.to_string());
     }
     Ok(result)
 }

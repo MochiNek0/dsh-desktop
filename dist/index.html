@@ -448,7 +448,13 @@
           <header class="doctor-head">
             <span class="doctor-spark" aria-hidden="true"><i></i><i></i><i></i></span>
             <h3 id="doctor-title"></h3>
-            <select id="doctor-model" hidden></select>
+            <div class="doctor-picker" id="doctor-picker" hidden>
+              <button id="doctor-model" type="button" aria-haspopup="listbox" aria-expanded="false">
+                <span id="doctor-model-label"></span>
+                <i class="doctor-chevron" aria-hidden="true"></i>
+              </button>
+              <div id="doctor-menu" role="listbox" hidden></div>
+            </div>
           </header>
           <p id="doctor-intro"></p>
           <ul id="doctor-warnings" hidden></ul>
@@ -459,6 +465,15 @@
             <span id="doctor-elapsed"></span>
             <button id="doctor-stop" class="link" type="button"></button>
           </div>
+          <form id="doctor-key" hidden>
+            <p id="doctor-key-title"></p>
+            <div class="doctor-key-row">
+              <input id="doctor-key-input" type="password" autocomplete="off" spellcheck="false" maxlength="300">
+              <button id="doctor-key-use" class="primary" type="submit"></button>
+              <button id="doctor-key-cancel" class="link" type="button"></button>
+            </div>
+            <p id="doctor-key-note"></p>
+          </form>
           <button id="doctor-start" class="primary" type="button"></button>
           <p id="doctor-privacy"></p>
           <form id="doctor-form" hidden>

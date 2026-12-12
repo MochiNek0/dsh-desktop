@@ -11,12 +11,22 @@
 }
 
 /* The error page keeps the boot page's centring while it fits, and scrolls
-   once the card makes it taller than the window. */
-body.failed {
-  height: auto;
-  min-height: 100vh;
-  overflow-y: auto;
-  padding: 36px 0;
+   once the card makes it taller than the window. The titlebar the app draws
+   over every page pins html and body to the window with `overflow: hidden
+   !important` (see controls.rs), so the body is made the scroller here with
+   a rule that outranks it, and `main` is centred with auto margins, which
+   give way instead of pushing the top out of reach when it does not fit. */
+html body.failed {
+  display: flex;
+  flex-direction: column;
+  height: 100% !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  padding-bottom: 36px;
+}
+body.failed main {
+  margin: auto;
+  padding-top: 20px;
 }
 /* With the card underneath, the detail gives up some height. */
 body.failed:has(#doctor:not([hidden])) #error-detail {
@@ -83,25 +93,152 @@ body.failed:has(#doctor:not([hidden])) #error-detail {
   font-weight: 600;
   color: var(--fg);
 }
-#doctor-model {
-  max-width: 230px;
+/* The model picker: a quiet button and a menu drawn like the app's own cards,
+   rather than the platform's select, which ignores the theme. */
+.doctor-picker {
+  position: relative;
+  min-width: 0;
+}
+#doctor #doctor-model {
+  gap: 6px;
+  max-width: 240px;
   height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
+  padding: 0 8px 0 10px;
   border-radius: 6px;
   background: var(--bg);
+  font-size: 12px;
   color: var(--muted);
-  font: 12px/1 inherit;
-  cursor: pointer;
-  outline: none;
 }
-#doctor-model:hover:not([disabled]),
-#doctor-model:focus {
+#doctor #doctor-model:hover:not([disabled]),
+#doctor #doctor-model[aria-expanded='true'] {
+  border-color: var(--accent);
   color: var(--fg);
 }
-#doctor-model[disabled] {
-  opacity: 0.6;
-  cursor: default;
+#doctor-model-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.doctor-chevron {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+[aria-expanded='true'] > .doctor-chevron {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+#doctor-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 10;
+  width: max-content;
+  min-width: 100%;
+  max-width: 320px;
+  max-height: 300px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+}
+#doctor-menu.up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.doctor-menu-group {
+  padding: 8px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.doctor-menu-rule {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+#doctor .doctor-menu-item {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+#doctor .doctor-menu-item:hover,
+#doctor .doctor-menu-item:focus {
+  background: var(--panel);
+  outline: none;
+}
+#doctor .doctor-menu-item.selected {
+  color: var(--accent);
+}
+#doctor .doctor-menu-item.selected::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  background: var(--accent);
+}
+#doctor .doctor-menu-item.action {
+  color: var(--accent);
+}
+.doctor-menu-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ----------------------------------------------------------- the key -- */
+
+#doctor-key {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+#doctor-key-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--fg);
+}
+.doctor-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#doctor-key-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1 ui-monospace, Consolas, monospace;
+  outline: none;
+}
+#doctor-key-input:focus {
+  border-color: var(--accent);
+}
+#doctor-key-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 
 #doctor-intro {
@@ -156,13 +293,13 @@ body.failed:has(#doctor:not([hidden])) #error-detail {
 
 /* -------------------------------------------------------------- chat -- */
 
+/* No height of its own: the page scrolls, so there is one scrollbar, not a
+   box of conversation cut off inside a page that is cut off too. */
 #doctor-chat {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: 340px;
   margin-top: 12px;
-  overflow-y: auto;
 }
 .doctor-msg {
   font-size: 13px;

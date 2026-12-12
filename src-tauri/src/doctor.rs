@@ -44,6 +44,8 @@ const MAX_MESSAGES: usize = 30;
 const MODEL_MESSAGES: usize = 16;
 /// How many progress steps one answer keeps.
 const MAX_STEPS: usize = 40;
+/// The picker's id for "DeepSeek, with the key typed on the card".
+const KEY_CHOICE: &str = "deepseek-key";
 
 #[derive(Default)]
 pub struct Doctor {
@@ -74,6 +76,13 @@ struct State {
     default_model: Option<String>,
     /// The picker's choice. Survives [`clear`]: it is the user's, not the failure's.
     choice: Option<String>,
+    /// A DeepSeek API key typed on the card, for when the model settings dsh
+    /// keeps cannot be read — most often because the file they live in is the
+    /// one that broke. Held in memory for this run of the app only: never
+    /// written anywhere, and gone when the app quits. Survives [`clear`].
+    key: Option<String>,
+    /// The last request found no model to use; the card offers the key.
+    needs_key: bool,
     /// The backups of the repairs that changed something, newest last, until
     /// undone or dsh comes up. Each undo puts back the newest one, so repairs
     /// that touched the same file come apart in order. Survives [`clear`].
@@ -222,6 +231,7 @@ pub fn record_failure(
     state.checking = true;
     state.blocked = None;
     state.restarting = false;
+    state.needs_key = false;
     stop_request(&mut state);
     state.model = None;
     state.network = None;
@@ -258,11 +268,9 @@ pub fn record_failure(
         let Some((models, default_model)) = listed else {
             return;
         };
-        if state
-            .choice
-            .as_ref()
-            .is_some_and(|choice| !models.iter().any(|model| model["id"] == choice.as_str()))
-        {
+        if state.choice.as_ref().is_some_and(|choice| {
+            choice != KEY_CHOICE && !models.iter().any(|model| model["id"] == choice.as_str())
+        }) {
             state.choice = None;
         }
         state.models = models;
@@ -381,6 +389,11 @@ pub fn choose(app: &AppHandle, id: &str) {
     }
     if id.is_empty() {
         state.choice = None;
+    } else if id == KEY_CHOICE {
+        if state.key.is_none() {
+            return;
+        }
+        state.choice = Some(KEY_CHOICE.to_string());
     } else if state.models.iter().any(|model| model["id"] == id) {
         state.choice = Some(id.to_string());
     } else {
@@ -389,6 +402,39 @@ pub fn choose(app: &AppHandle, id: &str) {
     let next = render(&state);
     drop(state);
     push(app, &next);
+}
+
+/// The card's key field: a DeepSeek API key to use instead of dsh's settings,
+/// or empty to forget it. Only while a failure card is up — the verb is a URL
+/// any page in the window could navigate to. When the card was asking for it,
+/// the diagnosis that found no model runs again at once.
+pub fn set_key(app: &AppHandle, key: &str) {
+    let key = key.trim();
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if state.failure.is_none() || occupied(&state) {
+        return;
+    }
+    let retry = if key.is_empty() {
+        state.key = None;
+        if state.choice.as_deref() == Some(KEY_CHOICE) {
+            state.choice = None;
+        }
+        false
+    } else {
+        if key.len() > 300 || !key.chars().all(|c| c.is_ascii_graphic()) {
+            return;
+        }
+        state.key = Some(key.to_string());
+        state.choice = Some(KEY_CHOICE.to_string());
+        std::mem::take(&mut state.needs_key)
+    };
+    let next = render(&state);
+    drop(state);
+    push(app, &next);
+    if retry {
+        ask(app, String::new());
+    }
 }
 
 fn start(app: &AppHandle, prompt: String, repair: bool) {
@@ -484,6 +530,13 @@ fn start(app: &AppHandle, prompt: String, repair: bool) {
                 );
             }
             Err(error) => {
+                let error = match error.strip_prefix(process::NO_MODEL) {
+                    Some(rest) => {
+                        state.needs_key = true;
+                        rest.to_string()
+                    }
+                    None => error,
+                };
                 let mut message = Message::new(Role::Error, redact::redact_user_paths(&error));
                 message.steps = steps;
                 message.changes = changes;
@@ -813,13 +866,18 @@ fn run(
             "启动失败上下文已清除。",
             "The startup failure is no longer current."
         ))?;
-        let choice = state.choice.as_ref().and_then(|id| {
-            state
+        let choice = match state.choice.as_deref() {
+            Some(KEY_CHOICE) => state
+                .key
+                .as_ref()
+                .map(|key| json!({ "provider": "deepseek", "apiKey": key })),
+            Some(id) => state
                 .models
                 .iter()
-                .find(|model| model["id"] == id.as_str())
-                .map(|model| json!({ "provider": model["provider"], "model": model["model"] }))
-        });
+                .find(|model| model["id"] == id)
+                .map(|model| json!({ "provider": model["provider"], "model": model["model"] })),
+            None => None,
+        };
         (
             failure.title.clone(),
             failure.detail.clone(),
@@ -915,6 +973,9 @@ fn view(state: &State) -> Value {
             "group": model["providerName"],
         })).collect::<Vec<_>>(),
         "choice": state.choice,
+        "keyChoice": KEY_CHOICE,
+        "hasKey": state.key.is_some(),
+        "needsKey": state.needs_key && state.key.is_none(),
         "defaultModel": state.default_model,
         "model": state.model,
         "network": state.network,

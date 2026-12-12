@@ -33,6 +33,46 @@ async function readYaml(yaml, path) {
   }
 }
 
+/**
+ * The rows of a profile layer that do parse, when the file as a whole does
+ * not. A layer is a list of plugin rows, one top-level `- ` item each, so it
+ * is cut at those items and each is parsed alone: a typo in one plugin's row
+ * no longer hides the model settings in another's. This is only for finding
+ * the model; the file stays as broken as it is, for dsh and for the model to
+ * see.
+ */
+function lenientRows(yaml, text) {
+  const chunks = []
+  let current = []
+  for (const line of text.split(/\r?\n/)) {
+    // A new row, a document marker, or anything else at the top level that is
+    // not a comment starts a chunk of its own.
+    if (/^(-(\s|$)|---|\.\.\.|[^\s#-])/.test(line) && current.length) {
+      chunks.push(current.join('\n'))
+      current = []
+    }
+    if (line === '---' || line === '...') continue
+    current.push(line)
+  }
+  if (current.length) chunks.push(current.join('\n'))
+  const kept = []
+  let skipped = 0
+  for (const chunk of chunks) {
+    // A chunk of comments alone parses to null and is simply passed over.
+    if (!chunk.trim()) continue
+    try {
+      const value = yaml.parse(chunk, {
+        customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+      })
+      if (Array.isArray(value)) kept.push(...value)
+      else if (value != null) skipped++
+    } catch {
+      skipped++
+    }
+  }
+  return { rows: kept, skipped }
+}
+
 function rows(document) {
   return Array.isArray(document) ? document : []
 }
@@ -146,18 +186,30 @@ export async function loadConfig(input) {
     },
   }
 
-  let profileDocument = []
-  try {
-    profileDocument = (await readYaml(yaml, join(profileDir, 'cordis.patch.yml'))) ?? []
-  } catch (error) {
-    doctorNotes.push(`profile configuration unusable, falling back to an AI from the environment: ${tilde(error.message)}`)
+  // The model settings live in the very files most likely to be what broke
+  // dsh. A file that does not parse is read row by row instead, for the rows
+  // that do; the notes tell the model the file is broken, so it looks there.
+  const broken = []
+  async function layer(file) {
+    const path = join(profileDir, file)
+    let text
+    try {
+      text = await readFile(path, 'utf8')
+    } catch (error) {
+      if (error?.code !== 'ENOENT') doctorNotes.push(`${tilde(path)} cannot be read: ${tilde(error.message)}`)
+      return []
+    }
+    try {
+      return parseYaml(yaml, text, path) ?? []
+    } catch {
+      broken.push(file)
+      const { rows: kept, skipped } = lenientRows(yaml, text)
+      doctorNotes.push(`${tilde(path)} is not valid YAML, which is likely why dsh fails to start. Read row by row for the AI settings: ${kept.length} rows parse, ${skipped} part(s) do not.`)
+      return kept
+    }
   }
-  let baseDocument = []
-  try {
-    baseDocument = (await readYaml(yaml, join(profileDir, 'cordis.yml'))) ?? []
-  } catch (error) {
-    doctorNotes.push(`base configuration unusable: ${tilde(error.message)}`)
-  }
+  const profileDocument = await layer('cordis.patch.yml')
+  const baseDocument = await layer('cordis.yml')
   if (doctorNotes.length) {
     input.diagnostics = { ...(input.diagnostics ?? {}), doctorNotes }
   }
@@ -172,6 +224,7 @@ export async function loadConfig(input) {
       ...pluginConfig(profileDocument, 'agent-default-model'),
     },
     records,
+    broken,
     resolveRef,
     credentials,
     authContext,

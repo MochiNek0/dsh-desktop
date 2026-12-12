@@ -80,7 +80,7 @@ async function materializeRoute(providerId, route, catalog, models, materialized
   materialized.set(providerId, routeModels)
 }
 
-export async function selectModel({ providers, defaultModel, records, resolveRef, credentials, authContext, pi }, choice) {
+export async function selectModel({ providers, defaultModel, records, broken = [], resolveRef, credentials, authContext, pi }, choice) {
   const catalog = new Map(pi.builtinProviders().map(provider => [provider.id, provider]))
   const models = pi.builtinModels({
     credentials,
@@ -93,6 +93,20 @@ export async function selectModel({ providers, defaultModel, records, resolveRef
   if (typeof models?.completeSimple !== 'function' || typeof models?.setProvider !== 'function') {
     throw pi.incompatible()
   }
+  // A DeepSeek key typed on the card, for when dsh's own settings cannot be
+  // read: DeepSeek's own API and models, nothing from the profile.
+  if (choice?.apiKey) {
+    const deepseek = catalog.get('deepseek')
+    const list = deepseek?.getModels() ?? []
+    const model = list.find(entry => entry.id === choice.model)
+      ?? list.find(entry => /flash/i.test(entry.id))
+      ?? list[0]
+    if (!model) {
+      throw new UserError(say('这个 DSH 里的 pi-ai 不带 DeepSeek，无法用 API Key 直连。', 'The pi-ai in this DSH has no DeepSeek provider, so the API key cannot be used.'))
+    }
+    return { models, model, providerId: 'deepseek', route: undefined, apiKey: choice.apiKey }
+  }
+
   const materialized = new Map()
   const providerErrors = []
 
@@ -139,10 +153,19 @@ export async function selectModel({ providers, defaultModel, records, resolveRef
   }
   if (!providerId) {
     const detail = providerErrors.length ? `\n${providerErrors.join('\n')}` : ''
+    if (broken.length) {
+      // Not "configure a model": one may well be configured, in the part of a
+      // file that is broken.
+      const files = broken.map(file => `profiles/web/${file}`).join(', ')
+      throw new UserError(say(
+        `DSH 的配置文件 ${files} 不是有效的 YAML，其中的模型设置也读不出来，这很可能就是 dsh 启动失败的原因。可以在下方填入 DeepSeek API Key，让 AI 用 DeepSeek 来修；也可以手动修正这个文件。${detail}`,
+        `DSH's configuration file ${files} is not valid YAML, and the model settings in it cannot be read either — which is likely why dsh fails to start. Enter a DeepSeek API key below to have DeepSeek fix it, or fix the file by hand.${detail}`,
+      ), 'no-model')
+    }
     throw new UserError(say(
-      `没有找到 DSH 已配置的 AI。请在 DSH 的“设置 → 模型”中配置 provider 和模型。${detail}`,
-      `No AI is configured in DSH. Set a provider and model under Settings → Models in DSH.${detail}`,
-    ))
+      `没有找到 DSH 已配置的 AI。可以在下方填入 DeepSeek API Key 直接使用 DeepSeek，或在 DSH 的“设置 → 模型”中配置 provider 和模型。${detail}`,
+      `No AI is configured in DSH. Enter a DeepSeek API key below to use DeepSeek directly, or set a provider and model under Settings → Models in DSH.${detail}`,
+    ), 'no-model')
   }
 
   let model = availableModels(providerId).find(entry => entry.id === modelId)

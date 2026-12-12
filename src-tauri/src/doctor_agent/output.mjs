@@ -33,5 +33,6 @@ export function fail(error) {
   } else {
     safe = message
   }
-  process.stdout.write(`${JSON.stringify({ ok: false, error: safe.slice(0, 1200) })}\n`)
+  const code = error?.user === true && typeof error.code === 'string' ? error.code : undefined
+  process.stdout.write(`${JSON.stringify({ ok: false, error: safe.slice(0, 1200), ...(code ? { code } : {}) })}\n`)
 }

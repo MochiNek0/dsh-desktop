@@ -13,8 +13,10 @@ export function say(chinese, english) {
 // An error whose message is already written for the user, and is passed on
 // as it is instead of being replaced by a generic one.
 export class UserError extends Error {
-  constructor(message) {
+  /** `code` tells the app what the card can offer, e.g. `no-model`. */
+  constructor(message, code) {
     super(message)
     this.user = true
+    if (code) this.code = code
   }
 }

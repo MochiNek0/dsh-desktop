@@ -380,6 +380,9 @@ pub enum Action {
     DoctorModel(String),
     /// Put back what the doctor's last repair changed.
     DoctorUndo,
+    /// A DeepSeek API key typed on the doctor card, or empty to forget it.
+    /// Checked and held in [`crate::doctor::set_key`]; never logged.
+    DoctorKey(String),
     /// Replace the profile's wildcard webserver host with loopback and start
     /// again. The loading page's third button, offered only on that failure;
     /// see [`crate::wildcard`].
@@ -517,6 +520,9 @@ pub fn action(url: &Url) -> Option<Action> {
             query(url, "id").unwrap_or_default().chars().take(300).collect(),
         )),
         "doctor-undo" => Some(Action::DoctorUndo),
+        "doctor-key" => Some(Action::DoctorKey(
+            query(url, "key").unwrap_or_default().chars().take(300).collect(),
+        )),
         "fix-host" => Some(Action::FixHost),
         "plugins-stalled" => Some(Action::PluginsStalled(said(url))),
         "safe-off" => Some(Action::SafeOff),
@@ -704,6 +710,7 @@ pub fn perform(app: &AppHandle, action: Action) {
         Action::DoctorCancel => return crate::doctor::cancel(app),
         Action::DoctorModel(id) => return crate::doctor::choose(app, &id),
         Action::DoctorUndo => return crate::doctor::undo(app),
+        Action::DoctorKey(key) => return crate::doctor::set_key(app, &key),
         Action::FixHost => return crate::fix_host(app),
         Action::PluginsStalled(said) => return crate::plugins_stalled(app, &said),
         Action::SafeOff => return crate::safe_off(app),
