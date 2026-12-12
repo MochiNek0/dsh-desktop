@@ -71,9 +71,12 @@ async function real(path) {
   try {
     return await realpath(path)
   } catch {
-    // Not there yet: resolve the folder it would go in.
-    const parent = await realpath(dirname(path)).catch(() => dirname(path))
-    return join(parent, basename(path))
+    // Not there yet: resolve the nearest folder that is, and put the missing
+    // names back on top. Resolving only the parent would leave a link higher
+    // up unresolved, and a write there would follow it out of the root.
+    const parent = dirname(path)
+    if (parent === path) return path
+    return join(await real(parent), basename(path))
   }
 }
 

@@ -58,16 +58,22 @@ pub struct Answer {
     pub network: Option<Value>,
 }
 
+/// How to shape the agent's command before it starts. The caller hands in
+/// `dsh::apply_path`, so the agent sees the user's login environment (model
+/// keys and a proxy set only in their shell) and the PATH dsh itself runs with.
+pub type Prepare<'a> = &'a dyn Fn(&mut Command);
+
 /// A diagnosis or repair. `progress` gets each step as the agent takes it.
 pub fn ask(
     node: &Path,
     dsh: &crate::dsh::Install,
     input: &Value,
     kind: Kind,
+    prepare: Prepare,
     cancel: &AtomicBool,
     progress: &dyn Fn(String),
 ) -> Result<Answer, String> {
-    let result = run(node, dsh, input, kind, cancel, &|event| {
+    let result = run(node, dsh, input, kind, prepare, cancel, &|event| {
         if event.get("event").and_then(Value::as_str) == Some("step") {
             if let Some(text) = event.get("text").and_then(Value::as_str) {
                 progress(text.to_string());
@@ -78,8 +84,14 @@ pub fn ask(
 }
 
 /// The models configured in dsh, for the card's picker.
-pub fn models(node: &Path, dsh: &crate::dsh::Install, input: &Value) -> Result<Value, String> {
-    run(node, dsh, input, Kind::Models, &AtomicBool::new(false), &|_| {})
+pub fn models(
+    node: &Path,
+    dsh: &crate::dsh::Install,
+    input: &Value,
+    prepare: Prepare,
+) -> Result<Value, String> {
+    let cancel = AtomicBool::new(false);
+    run(node, dsh, input, Kind::Models, prepare, &cancel, &|_| {})
 }
 
 fn run(
@@ -87,6 +99,7 @@ fn run(
     dsh: &crate::dsh::Install,
     input: &Value,
     kind: Kind,
+    prepare: Prepare,
     cancel: &AtomicBool,
     on_event: &dyn Fn(Value),
 ) -> Result<Value, String> {
@@ -115,37 +128,31 @@ fn run(
                 )
             })?;
         }
-        run_node(
-            node,
-            &directory.join("main.mjs"),
-            &input.to_string(),
-            &dsh.package_dir(),
-            kind,
-            cancel,
-            on_event,
-        )
+        let mut command = Command::new(node);
+        // First, so the switch in `run_node` has the last word over the login
+        // environment.
+        prepare(&mut command);
+        command
+            .arg(directory.join("main.mjs"))
+            .current_dir(dsh.package_dir());
+        run_node(command, &input.to_string(), kind, cancel, on_event)
     })();
     let _ = std::fs::remove_dir_all(&directory);
     result
 }
 
 fn run_node(
-    node: &Path,
-    script: &Path,
+    mut command: Command,
     input: &str,
-    cwd: &Path,
     kind: Kind,
     cancel: &AtomicBool,
     on_event: &dyn Fn(Value),
 ) -> Result<Value, String> {
-    let mut command = Command::new(node);
     // The proxy variables are inherited, because the agent routes the way dsh
     // does — through dsh's own proxy package, which reads them. Only Node's
     // own reading of them is switched off: under that flag Node exits before
     // running anything on a SOCKS value, which dsh merely skips.
     command
-        .arg(script)
-        .current_dir(cwd)
         .env_remove("NODE_USE_ENV_PROXY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

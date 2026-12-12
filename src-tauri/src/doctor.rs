@@ -584,6 +584,7 @@ fn reinstall_plugins(app: &AppHandle) -> Result<(), String> {
         .or_else(|| manifest["bin"]["dsh"].as_str())
         .unwrap_or("lib/bin.js");
     let mut command = std::process::Command::new(&node);
+    dsh::apply_path(app, &mut command);
     command
         .arg(package.join(bin))
         .args(["plugin", "--profile", crate::plugins::PROFILE, "install"])
@@ -671,7 +672,9 @@ fn tools(app: &AppHandle) -> Result<(PathBuf, dsh::Install), String> {
 /// read; the card then simply uses dsh's default.
 fn list_models(app: &AppHandle) -> Option<(Vec<Value>, Option<String>)> {
     let (node, dsh) = tools(app).ok()?;
-    let listed = process::models(&node, &dsh, &prompt::models_input(app, &dsh))
+    let listed = process::models(&node, &dsh, &prompt::models_input(app, &dsh), &|command| {
+        dsh::apply_path(app, command)
+    })
         .map_err(|error| eprintln!("dsh-desktop: could not list the doctor's models: {error}"))
         .ok()?;
     let models = listed["models"].as_array().cloned().unwrap_or_default();
@@ -734,7 +737,15 @@ fn run(
     } else {
         process::Kind::Diagnose
     };
-    let answer = process::ask(&node, &dsh, &input, kind, cancel, progress)?;
+    let answer = process::ask(
+        &node,
+        &dsh,
+        &input,
+        kind,
+        &|command| dsh::apply_path(app, command),
+        cancel,
+        progress,
+    )?;
     Ok((answer, offer))
 }
 
