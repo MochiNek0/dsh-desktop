@@ -1,0 +1,893 @@
+//! A small, failure-only repair assistant.
+//!
+//! There is no resident doctor process. The loading page records a failure,
+//! shows a card, and only a click starts one short-lived Node process. That
+//! process reads the user's existing dsh profile and calls the model dsh is
+//! configured to use (or the one picked on the card), with a few tools.
+//!
+//! Two modes. A **diagnosis** may only look: read files under DSH_HOME and the
+//! dsh install. It may propose repairs from a fixed list (see [`actions`]),
+//! drawn as buttons. One of them, "let the AI fix it", starts a **repair**
+//! run, which may also change files under DSH_HOME and reinstall or remove a
+//! plugin — every change backed up first (see [`backup`]) and undoable from
+//! the card. When a repair changed something, dsh is restarted right away to
+//! verify it.
+//!
+//! A repair that restarts dsh is remembered until dsh either comes up
+//! ([`recovered`]) or fails again, in which case the next card carries the
+//! conversation on and tells the model what was already tried.
+
+mod actions;
+mod backup;
+mod checks;
+mod command;
+mod context;
+mod process;
+mod prompt;
+mod proxy;
+mod redact;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager};
+
+use crate::dsh;
+use actions::{Offer, Repair};
+
+/// How many messages the card keeps on screen.
+const MAX_MESSAGES: usize = 30;
+/// How many of them, at most, go to the model as the conversation.
+const MODEL_MESSAGES: usize = 16;
+/// How many progress steps one answer keeps.
+const MAX_STEPS: usize = 40;
+
+#[derive(Default)]
+pub struct Doctor {
+    inner: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    failure: Option<Failure>,
+    messages: Vec<Message>,
+    checks: Vec<Value>,
+    checking: bool,
+    /// Why no diagnosis can run on this machine, once the checks know.
+    blocked: Option<String>,
+    busy: bool,
+    /// Whether the run in flight is a repair rather than a diagnosis.
+    repairing: bool,
+    /// What the run in flight has done so far.
+    steps: Vec<String>,
+    /// A repair changed things and dsh is being restarted to verify them.
+    restarting: bool,
+    /// Kills the running request's Node process when set; see [`cancel`].
+    cancel: Option<Arc<AtomicBool>>,
+    model: Option<String>,
+    network: Option<Value>,
+    /// The models configured in dsh, for the picker, and dsh's own default.
+    models: Vec<Value>,
+    default_model: Option<String>,
+    /// The picker's choice. Survives [`clear`]: it is the user's, not the failure's.
+    choice: Option<String>,
+    /// The backup of the last repair that changed something, until undone or
+    /// dsh comes up. Survives [`clear`].
+    undo: Option<PathBuf>,
+    /// A repair the user pressed that restarted dsh, with the conversation that
+    /// led to it. Survives [`clear`]; ended by [`recovered`] or the next failure.
+    attempt: Option<Attempt>,
+    /// Bumped by every failure, request and clear: a request whose answer
+    /// arrives under another number is stale.
+    generation: u64,
+    /// Bumped only by a new failure or a clear, so that a question asked while
+    /// the checks are still running does not throw the checks away.
+    episode: u64,
+}
+
+struct Failure {
+    title: String,
+    detail: String,
+    /// Whether the loading page offers to set plugins aside for this failure.
+    rescue: bool,
+    /// Whether the wildcard-host fix applies to it.
+    fix: bool,
+    /// What was tried before this failure, if anything, as the model sees it.
+    previous: Option<Value>,
+}
+
+struct Attempt {
+    /// What the card's note calls it.
+    label: String,
+    /// What the model is told was tried.
+    previous: Value,
+    messages: Vec<Message>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    /// A failed request. Shown on the card, never sent back to the model as if
+    /// it had said it.
+    Error,
+    /// Something the app says on the card — a repair was tried — that the model
+    /// learns from the diagnostics instead.
+    Note,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Error => "error",
+            Role::Note => "note",
+        }
+    }
+}
+
+struct Message {
+    role: Role,
+    content: String,
+    /// Repairs proposed with an answer. Only the latest answer's are drawn.
+    actions: Vec<Repair>,
+    /// What the agent looked at and did on the way to this answer.
+    steps: Vec<String>,
+    /// What a repair run changed.
+    changes: Vec<String>,
+}
+
+impl Message {
+    fn new(role: Role, content: String) -> Self {
+        Self {
+            role,
+            content,
+            actions: Vec::new(),
+            steps: Vec::new(),
+            changes: Vec::new(),
+        }
+    }
+}
+
+/// The script that draws `view` on the loading page.
+pub fn call(view: &str) -> String {
+    format!("window.__dshDoctor && window.__dshDoctor({view})")
+}
+
+/// Remember a launch failure and draw its card.
+///
+/// `rescue` and `fix` are the loading page's own offers for this failure, and
+/// bound what the doctor may propose. `deliver` gets each script to evaluate;
+/// the caller routes it through the loading page's queue, so a failure that
+/// happened before the page finished loading still gets its card. The card
+/// arrives at once with the environment checks pending, and again once they
+/// and the model list are in: they start processes, and this can be called on
+/// the main thread.
+pub fn record_failure(
+    app: &AppHandle,
+    title: &str,
+    detail: &str,
+    rescue: bool,
+    fix: bool,
+    deliver: impl Fn(String) + Send + 'static,
+) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    state.episode = state.episode.wrapping_add(1);
+    let episode = state.episode;
+
+    let attempt = state.attempt.take();
+    state.messages.clear();
+    let previous = attempt.map(|attempt| {
+        state.messages = attempt.messages;
+        for message in &mut state.messages {
+            message.actions.clear();
+        }
+        let note = t!(
+            "已尝试「{}」，dsh 仍然没有启动。新的错误在上方。",
+            "Tried \"{}\", and dsh still did not start. The new error is above.",
+            attempt.label
+        );
+        push_message(&mut state, Message::new(Role::Note, note));
+        attempt.previous
+    });
+
+    state.failure = Some(Failure {
+        title: title.to_string(),
+        detail: detail.to_string(),
+        rescue,
+        fix,
+        previous,
+    });
+    state.checks.clear();
+    state.checking = true;
+    state.blocked = None;
+    state.restarting = false;
+    stop_request(&mut state);
+    state.model = None;
+    state.network = None;
+    let first = render(&state);
+    drop(state);
+    deliver(call(&first));
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let collected = checks::collect(&app);
+        let blocked = collected.blocked.is_some();
+        {
+            let doctor = app.state::<Doctor>();
+            let mut state = doctor.inner.lock().unwrap();
+            if state.episode != episode || state.failure.is_none() {
+                return;
+            }
+            state.checks = collected.checks;
+            state.blocked = collected.blocked;
+            state.checking = false;
+            let next = render(&state);
+            drop(state);
+            deliver(call(&next));
+        }
+        if blocked {
+            return;
+        }
+        let listed = list_models(&app);
+        let doctor = app.state::<Doctor>();
+        let mut state = doctor.inner.lock().unwrap();
+        if state.episode != episode || state.failure.is_none() {
+            return;
+        }
+        let Some((models, default_model)) = listed else {
+            return;
+        };
+        if state
+            .choice
+            .as_ref()
+            .is_some_and(|choice| !models.iter().any(|model| model["id"] == choice.as_str()))
+        {
+            state.choice = None;
+        }
+        state.models = models;
+        state.default_model = default_model;
+        let next = render(&state);
+        drop(state);
+        deliver(call(&next));
+    });
+}
+
+/// Invalidate an outstanding request when dsh is being started or stopped. A
+/// repair in flight is kept: this is exactly the stop it asked for.
+pub fn clear(app: &AppHandle) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    state.episode = state.episode.wrapping_add(1);
+    stop_request(&mut state);
+    state.failure = None;
+    state.messages.clear();
+    state.checks.clear();
+    state.checking = false;
+    state.blocked = None;
+    state.restarting = false;
+    state.model = None;
+    state.network = None;
+}
+
+/// End the request in flight, if any: its Node process is killed, and its
+/// answer, should one still arrive, is stale under the new generation.
+fn stop_request(state: &mut State) {
+    if let Some(flag) = state.cancel.take() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    state.busy = false;
+    state.repairing = false;
+    state.steps.clear();
+}
+
+/// The card's cancel button: stop waiting for an answer that is taking too long.
+pub fn cancel(app: &AppHandle) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if !state.busy || state.failure.is_none() {
+        return;
+    }
+    state.generation = state.generation.wrapping_add(1);
+    let repairing = state.repairing;
+    stop_request(&mut state);
+    // The question stays on screen; the note keeps it from going to the model
+    // unanswered, the way an error does.
+    let mut message = Message::new(Role::Error, t!("已取消。", "Cancelled.").to_string());
+    // A repair cut short may already have changed something.
+    if repairing {
+        if let Some(dir) = state.undo.clone() {
+            message.changes = backup::changes(&dir);
+        }
+    }
+    push_message(&mut state, message);
+    let next = render(&state);
+    drop(state);
+    push(app, &next);
+}
+
+/// dsh came up: whatever was tried worked, or was not needed.
+pub fn recovered(app: &AppHandle) {
+    clear(app);
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if let Some(attempt) = state.attempt.take() {
+        eprintln!("dsh-desktop: dsh came up after the doctor's \"{}\"", attempt.label);
+    }
+    if let Some(dir) = state.undo.take() {
+        eprintln!("dsh-desktop: the doctor's changes are backed up in {}", dir.display());
+    }
+}
+
+/// Start one diagnosis. The webview has no IPC by design, so the prompt arrives
+/// through the same fixed navigation verb as the other loading-page buttons.
+pub fn ask(app: &AppHandle, prompt: String) {
+    let prompt: String = prompt.chars().take(4000).collect();
+    let prompt = if prompt.trim().is_empty() {
+        prompt::default_prompt()
+    } else {
+        prompt
+    };
+    start(app, prompt, false);
+}
+
+/// The model picker: a configured model's id, or empty for dsh's own default.
+pub fn choose(app: &AppHandle, id: &str) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if state.busy {
+        return;
+    }
+    if id.is_empty() {
+        state.choice = None;
+    } else if state.models.iter().any(|model| model["id"] == id) {
+        state.choice = Some(id.to_string());
+    } else {
+        return;
+    }
+    let next = render(&state);
+    drop(state);
+    push(app, &next);
+}
+
+fn start(app: &AppHandle, prompt: String, repair: bool) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if state.failure.is_none() || state.busy || state.blocked.is_some() {
+        return;
+    }
+    state.generation = state.generation.wrapping_add(1);
+    let generation = state.generation;
+    push_message(&mut state, Message::new(Role::User, prompt));
+    state.busy = true;
+    state.repairing = repair;
+    state.steps.clear();
+    let backup_dir = repair.then(|| backup::folder(&crate::plugins::dsh_home()));
+    if let Some(dir) = &backup_dir {
+        // Known before the run ends, so a cancelled repair can still be undone.
+        state.undo = Some(dir.clone());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel = Some(cancel.clone());
+    let first = render(&state);
+    drop(state);
+    push(app, &first);
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let progress = |text: String| {
+            let doctor = app.state::<Doctor>();
+            let mut state = doctor.inner.lock().unwrap();
+            if state.generation != generation {
+                return;
+            }
+            state.steps.push(text);
+            let excess = state.steps.len().saturating_sub(MAX_STEPS);
+            state.steps.drain(..excess);
+            let next = render(&state);
+            drop(state);
+            push(&app, &next);
+        };
+        let result = run(&app, repair, backup_dir.as_ref(), &cancel, &progress);
+        // What was changed is read off the backup, not the answer: a run that
+        // failed half way may still have changed something.
+        let changes = backup_dir.as_deref().map(backup::changes).unwrap_or_default();
+
+        let doctor = app.state::<Doctor>();
+        let mut state = doctor.inner.lock().unwrap();
+        if repair && changes.is_empty() && state.undo == backup_dir {
+            state.undo = None;
+        }
+        if state.generation != generation || state.failure.is_none() {
+            return;
+        }
+        state.busy = false;
+        state.repairing = false;
+        state.cancel = None;
+        let steps = std::mem::take(&mut state.steps);
+        let mut verify = None;
+        match result {
+            Ok((answer, offer)) => {
+                let (text, repairs) = actions::split(&answer.text, &offer);
+                state.model = Some(answer.model);
+                state.network = answer.network;
+                if !changes.is_empty() {
+                    // dsh is restarted to check the change; a repair the model
+                    // also asked for, such as setting a plugin aside, is how.
+                    let how = repairs
+                        .iter()
+                        .find(|repair| repair.restarts())
+                        .cloned()
+                        .unwrap_or(Repair::Restart);
+                    verify = Some(how);
+                }
+                push_message(
+                    &mut state,
+                    Message {
+                        role: Role::Assistant,
+                        content: text,
+                        actions: if verify.is_some() { Vec::new() } else { repairs },
+                        steps,
+                        changes: changes.clone(),
+                    },
+                );
+            }
+            Err(error) => {
+                let mut message = Message::new(Role::Error, redact::redact_user_paths(&error));
+                message.steps = steps;
+                message.changes = changes;
+                push_message(&mut state, message);
+            }
+        }
+        if let Some(how) = &verify {
+            state.restarting = true;
+            let messages = std::mem::take(&mut state.messages);
+            // The card keeps showing the answer while dsh restarts.
+            state.messages = messages
+                .iter()
+                .map(|message| Message {
+                    role: message.role,
+                    content: message.content.clone(),
+                    actions: Vec::new(),
+                    steps: message.steps.clone(),
+                    changes: message.changes.clone(),
+                })
+                .collect();
+            let changed = messages
+                .last()
+                .map(|message| message.changes.clone())
+                .unwrap_or_default();
+            state.attempt = Some(Attempt {
+                label: t!("AI 修复", "the AI's repair").to_string(),
+                previous: json!({
+                    "id": "auto-fix",
+                    "changes": changed,
+                    "thenPressed": how.id(),
+                }),
+                messages,
+            });
+        }
+        let next = render(&state);
+        drop(state);
+        push(&app, &next);
+        if let Some(how) = verify {
+            // Long enough to read what was changed before the page moves on.
+            std::thread::sleep(Duration::from_millis(1500));
+            how.perform(&app);
+        }
+    });
+}
+
+/// A repair button on the card. Checked again here, against this failure's
+/// offer, because the verb is a URL any page could navigate to.
+pub fn act(app: &AppHandle, id: &str, plugin: Option<&str>) {
+    let Some(repair) = Repair::parse(id, plugin) else {
+        return;
+    };
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    let Some(failure) = &state.failure else {
+        return;
+    };
+    if state.busy || !offer(app, failure, true).allows(&repair) {
+        return;
+    }
+    if repair == Repair::AutoFix {
+        drop(state);
+        return start(app, prompt::repair_prompt(), true);
+    }
+    if repair.restarts() {
+        let messages = std::mem::take(&mut state.messages);
+        state.attempt = Some(Attempt {
+            label: repair.label(),
+            previous: repair.to_json(),
+            messages,
+        });
+    }
+    drop(state);
+    repair.perform(app);
+}
+
+/// The card's undo link: put back everything the last repair changed.
+pub fn undo(app: &AppHandle) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if state.busy || state.failure.is_none() {
+        return;
+    }
+    let Some(dir) = state.undo.take() else {
+        return;
+    };
+    state.generation = state.generation.wrapping_add(1);
+    let generation = state.generation;
+    state.busy = true;
+    state.steps = vec![t!("正在撤销修改", "Undoing the changes").to_string()];
+    let first = render(&state);
+    drop(state);
+    push(app, &first);
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let result = backup::undo(&dir, &crate::plugins::dsh_home()).and_then(|undone| {
+            if undone.reinstall {
+                reinstall_plugins(&app)?;
+            }
+            Ok(undone)
+        });
+        let doctor = app.state::<Doctor>();
+        let mut state = doctor.inner.lock().unwrap();
+        if state.generation != generation {
+            return;
+        }
+        state.busy = false;
+        state.steps.clear();
+        let message = match result {
+            Ok(undone) => Message::new(
+                Role::Note,
+                t!(
+                    "已撤销 AI 的修改（恢复了 {} 个文件）。可以点「重启 dsh」再试一次。",
+                    "The AI's changes are undone ({} files restored). Press \"Restart dsh\" to try again.",
+                    undone.files
+                ),
+            ),
+            Err(error) => {
+                // Not undone: keep the backup on offer.
+                state.undo = Some(dir);
+                Message::new(Role::Error, redact::redact_user_paths(&error))
+            }
+        };
+        push_message(&mut state, message);
+        let next = render(&state);
+        drop(state);
+        push(&app, &next);
+    });
+}
+
+/// After an undo restored the profile's package list: install from it again,
+/// with dsh's own plugin command.
+fn reinstall_plugins(app: &AppHandle) -> Result<(), String> {
+    let (node, dsh) = tools(app)?;
+    let package = dsh.package_dir();
+    let manifest: Value = std::fs::read_to_string(package.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let bin = manifest["bin"]
+        .as_str()
+        .or_else(|| manifest["bin"]["dsh"].as_str())
+        .unwrap_or("lib/bin.js");
+    let mut command = std::process::Command::new(&node);
+    command
+        .arg(package.join(bin))
+        .args(["plugin", "--profile", crate::plugins::PROFILE, "install"])
+        .current_dir(crate::plugins::profile_dir(app))
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::server::CREATE_NO_WINDOW);
+    }
+    dsh::printed(command, Duration::from_secs(300)).map(|_| ()).ok_or(
+        t!(
+            "文件已恢复，但重新安装插件失败。可以在插件面板里重新安装。",
+            "The files are restored, but reinstalling the plugins failed. Reinstall them from the plugin panel."
+        )
+        .to_string(),
+    )
+}
+
+fn offer(app: &AppHandle, failure: &Failure, auto_fix: bool) -> Offer {
+    Offer {
+        plugins: if failure.rescue {
+            crate::plugins::inventory(app)
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        fix: failure.fix,
+        auto_fix,
+    }
+}
+
+fn push_message(state: &mut State, message: Message) {
+    state.messages.push(message);
+    let excess = state.messages.len().saturating_sub(MAX_MESSAGES);
+    state.messages.drain(..excess);
+}
+
+/// The conversation as the model should see it.
+///
+/// A failed request leaves no answer, so the question that got none is dropped
+/// with its error — the question after it is what the user is asking now, and
+/// two user turns in a row is a shape some APIs refuse. The app's own notes
+/// stay on the card. The window is then cut to start on a user turn, which
+/// Anthropic's API requires.
+fn model_history(messages: &[Message]) -> Vec<Value> {
+    let mut history: Vec<&Message> = Vec::new();
+    for message in messages {
+        match message.role {
+            Role::Error => {
+                if history.last().is_some_and(|last| last.role == Role::User) {
+                    history.pop();
+                }
+            }
+            Role::Note => {}
+            Role::User | Role::Assistant => history.push(message),
+        }
+    }
+    let window = &history[history.len().saturating_sub(MODEL_MESSAGES)..];
+    let first = window
+        .iter()
+        .position(|message| message.role == Role::User)
+        .unwrap_or(window.len());
+    window[first..]
+        .iter()
+        .map(|message| json!({ "role": message.role.as_str(), "content": message.content }))
+        .collect()
+}
+
+fn tools(app: &AppHandle) -> Result<(PathBuf, dsh::Install), String> {
+    let node = dsh::active_node(app).ok_or(t!(
+        "找不到可用的 Node 运行环境，无法调用 DSH 配置的 AI。",
+        "No usable Node was found, so the AI configured in DSH cannot be called."
+    ))?;
+    let dsh = dsh::current(app).ok_or(t!(
+        "找不到已安装的 DSH，无法读取它的 AI 配置。",
+        "No installed DSH was found, so its AI configuration cannot be read."
+    ))?;
+    Ok((node, dsh))
+}
+
+/// The configured models and dsh's default one, or `None` when they cannot be
+/// read; the card then simply uses dsh's default.
+fn list_models(app: &AppHandle) -> Option<(Vec<Value>, Option<String>)> {
+    let (node, dsh) = tools(app).ok()?;
+    let listed = process::models(&node, &dsh, &prompt::models_input(app, &dsh))
+        .map_err(|error| eprintln!("dsh-desktop: could not list the doctor's models: {error}"))
+        .ok()?;
+    let models = listed["models"].as_array().cloned().unwrap_or_default();
+    let default_model = listed["current"].as_str().map(str::to_string);
+    Some((models, default_model))
+}
+
+fn run(
+    app: &AppHandle,
+    repair: bool,
+    backup_dir: Option<&PathBuf>,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> Result<(process::Answer, Offer), String> {
+    let (title, detail, history, offer, previous, choice) = {
+        let doctor = app.state::<Doctor>();
+        let state = doctor.inner.lock().unwrap();
+        let failure = state.failure.as_ref().ok_or(t!(
+            "启动失败上下文已清除。",
+            "The startup failure is no longer current."
+        ))?;
+        let choice = state.choice.as_ref().and_then(|id| {
+            state
+                .models
+                .iter()
+                .find(|model| model["id"] == id.as_str())
+                .map(|model| json!({ "provider": model["provider"], "model": model["model"] }))
+        });
+        (
+            failure.title.clone(),
+            failure.detail.clone(),
+            model_history(&state.messages),
+            // A repair run's own answer does not offer another repair run.
+            offer(app, failure, !repair),
+            failure.previous.clone(),
+            choice,
+        )
+    };
+    let (node, dsh) = tools(app)?;
+    let node_version = command::output(&node, &["--version"]).unwrap_or_else(|| "unknown".into());
+    let node_ok = dsh::meets_floor(&node);
+    let input = prompt::input(
+        app,
+        &dsh,
+        prompt::Request {
+            repair,
+            choice,
+            backup_dir: backup_dir.map(|dir| dir.display().to_string()),
+            context: context::collect(app, &node_version, node_ok),
+            node_version,
+            title,
+            detail,
+            history,
+            actions: offer.describe(),
+            previous,
+        },
+    );
+    let kind = if repair {
+        process::Kind::Repair
+    } else {
+        process::Kind::Diagnose
+    };
+    let answer = process::ask(&node, &dsh, &input, kind, cancel, progress)?;
+    Ok((answer, offer))
+}
+
+fn render(state: &State) -> String {
+    serde_json::to_string(&view(state)).expect("doctor view is serializable")
+}
+
+fn view(state: &State) -> Value {
+    let Some(failure) = &state.failure else {
+        return json!({ "active": false });
+    };
+    let latest_answer = state
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant);
+    json!({
+        "active": true,
+        "failure": { "title": failure.title, "detail": failure.detail },
+        "checks": state.checks,
+        "checking": state.checking,
+        "blocked": state.blocked,
+        "messages": state.messages.iter().enumerate().map(|(index, message)| json!({
+            "role": message.role.as_str(),
+            "content": message.content,
+            "actions": if Some(index) == latest_answer && !state.restarting {
+                message.actions.iter().map(Repair::to_json).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
+            "steps": message.steps,
+            "changes": message.changes,
+        })).collect::<Vec<_>>(),
+        "busy": state.busy,
+        "repairing": state.repairing,
+        "steps": state.steps,
+        "restarting": state.restarting,
+        "canUndo": state.undo.is_some() && !state.busy && !state.restarting,
+        "models": state.models.iter().map(|model| json!({
+            "id": model["id"],
+            "name": model["name"],
+            "group": model["providerName"],
+        })).collect::<Vec<_>>(),
+        "choice": state.choice,
+        "defaultModel": state.default_model,
+        "model": state.model,
+        "network": state.network,
+    })
+}
+
+fn push(app: &AppHandle, view: &str) {
+    crate::controls::eval(app, &call(view));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: Role, content: &str) -> Message {
+        Message::new(role, content.into())
+    }
+
+    fn roles(history: &[Value]) -> Vec<&str> {
+        history
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect()
+    }
+
+    fn failure() -> Failure {
+        Failure {
+            title: "t".into(),
+            detail: "d".into(),
+            rescue: false,
+            fix: false,
+            previous: None,
+        }
+    }
+
+    #[test]
+    fn view_is_an_object_not_a_quoted_json_string() {
+        assert_eq!(
+            call(r#"{"active":true,"messages":[]}"#),
+            r#"window.__dshDoctor && window.__dshDoctor({"active":true,"messages":[]})"#
+        );
+    }
+
+    #[test]
+    fn a_failed_question_and_its_error_stay_off_the_model() {
+        let history = model_history(&[
+            message(Role::User, "first"),
+            message(Role::Error, "no network"),
+            message(Role::User, "again"),
+        ]);
+        assert_eq!(roles(&history), ["user"]);
+        assert_eq!(history[0]["content"], "again");
+    }
+
+    #[test]
+    fn the_apps_own_notes_stay_off_the_model() {
+        let history = model_history(&[
+            message(Role::User, "why"),
+            message(Role::Assistant, "plugin a"),
+            message(Role::Note, "tried it"),
+            message(Role::User, "now what"),
+        ]);
+        assert_eq!(roles(&history), ["user", "assistant", "user"]);
+    }
+
+    #[test]
+    fn a_cut_window_still_opens_on_a_user_turn() {
+        let mut messages = Vec::new();
+        for turn in 0..20 {
+            messages.push(message(Role::User, &format!("q{turn}")));
+            messages.push(message(Role::Assistant, &format!("a{turn}")));
+        }
+        messages.push(message(Role::User, "last"));
+        let history = model_history(&messages);
+        assert_eq!(history[0]["role"], "user");
+        assert!(history.len() <= MODEL_MESSAGES);
+        assert_eq!(history.last().unwrap()["content"], "last");
+    }
+
+    #[test]
+    fn only_the_latest_answer_carries_buttons() {
+        let mut old = message(Role::Assistant, "old");
+        old.actions = vec![Repair::OpenLogs];
+        let mut new = message(Role::Assistant, "new");
+        new.actions = vec![Repair::Restart];
+        let state = State {
+            failure: Some(failure()),
+            messages: vec![old, new],
+            ..State::default()
+        };
+        let view = view(&state);
+        assert_eq!(view["messages"][0]["actions"], json!([]));
+        assert_eq!(view["messages"][1]["actions"][0]["id"], "restart");
+    }
+
+    #[test]
+    fn no_buttons_and_no_undo_while_dsh_restarts_to_verify() {
+        let mut answer = message(Role::Assistant, "fixed");
+        answer.actions = vec![Repair::Restart];
+        answer.changes = vec!["edited a".into()];
+        let state = State {
+            failure: Some(failure()),
+            messages: vec![answer],
+            restarting: true,
+            undo: Some(PathBuf::from("backup")),
+            ..State::default()
+        };
+        let view = view(&state);
+        assert_eq!(view["messages"][0]["actions"], json!([]));
+        assert_eq!(view["messages"][0]["changes"][0], "edited a");
+        assert_eq!(view["canUndo"], false);
+    }
+}
