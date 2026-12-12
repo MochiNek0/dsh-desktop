@@ -70,11 +70,26 @@ export async function diagnose(input, { models, model, providerId, route, apiKey
   const turns = (input.history ?? []).filter(message => message.role === 'user' || message.role === 'assistant')
   const firstUser = turns.findIndex(message => message.role === 'user')
   if (firstUser < 0) throw new UserError(say('没有要发送给 AI 的问题。', 'There is no question to send to the AI.'))
-  const messages = turns.slice(firstUser).map(message => ({
-    role: message.role,
-    content: [{ type: 'text', text: String(message.content).slice(0, 12000) }],
-    timestamp: Date.now(),
-  }))
+  // The card keeps only the text of earlier answers. pi-ai wants a whole
+  // assistant message — it reads usage.totalTokens off each one to size the
+  // context, and threw on the missing field once a follow-up or a repair
+  // carried an earlier answer. Zero usage is read as unknown, and the context
+  // is then estimated from the text instead.
+  const noUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+  const messages = turns.slice(firstUser).map(message => {
+    const content = [{ type: 'text', text: String(message.content).slice(0, 12000) }]
+    if (message.role === 'user') return { role: 'user', content, timestamp: Date.now() }
+    return {
+      role: 'assistant',
+      content,
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: noUsage,
+      stopReason: 'stop',
+      timestamp: Date.now(),
+    }
+  })
   const options = {
     apiKey,
     maxTokens: Math.min(4096, model.maxTokens ?? 4096),
