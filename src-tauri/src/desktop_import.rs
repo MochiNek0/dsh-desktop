@@ -149,7 +149,7 @@ fn shown_path(path: &Value) -> String {
 /// does not ask, and does not spend the offer either.
 pub fn offer(app: &AppHandle, visible: bool, report: &crate::dsh::Report) {
     let asked = REQUESTED.swap(false, Ordering::SeqCst);
-    if !(visible || asked) || !available() || (!asked && remembered(app)) {
+    if !would_offer(app, visible, asked) {
         return;
     }
     let Some(dsh) = crate::dsh::current(app) else {
@@ -205,6 +205,19 @@ pub fn offer(app: &AppHandle, visible: bool, report: &crate::dsh::Report) {
     if accepted {
         import(app, &dsh, report);
     }
+}
+
+/// Whether [`offer`] has anything to do on this start: someone is looking or
+/// asked, there is a Desktop profile, and the offer is not spent.
+fn would_offer(app: &AppHandle, visible: bool, asked: bool) -> bool {
+    (visible || asked) && available() && (asked || !remembered(app))
+}
+
+/// Whether the next [`offer`] would do anything, without spending a request.
+/// See [`crate::early`], which must leave the start to the ordinary path when
+/// it would: the offer is a question, and there is no window yet to ask it in.
+pub fn would_offer_now(app: &AppHandle, visible: bool) -> bool {
+    would_offer(app, visible, REQUESTED.load(Ordering::SeqCst))
 }
 
 fn question(plan: &Plan) -> String {

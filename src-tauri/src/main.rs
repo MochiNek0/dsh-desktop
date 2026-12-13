@@ -15,6 +15,7 @@ mod desktop_import;
 mod dialog;
 mod doctor;
 mod dsh;
+mod early;
 mod folder;
 mod login_env;
 mod memory;
@@ -162,19 +163,33 @@ fn main() {
             // comes up, and `dsh::apply_path` waits for whatever is left of it.
             login_env::start();
 
+            let visible = !std::env::args().any(|argument| argument == AUTOSTART_FLAG);
+            let args: Vec<String> = std::env::args().collect();
+            // Development builds only: a shipped app has no business drawing a
+            // made-up failure because of a command-line flag.
+            let doctor_test = cfg!(debug_assertions)
+                && args.iter().any(|argument| argument == DOCTOR_TEST_FLAG);
+
+            // Next, before the window: building it is the slowest thing in this
+            // hook, and `dsh web` — slower still — need not wait for it on a
+            // launch with nothing to ask before the spawn. The boot adopts what
+            // this starts, or starts dsh the ordinary way. See [`early`].
+            if !doctor_test {
+                early::begin(app.handle(), visible);
+            }
+
             let preference = theme::preference();
             let origin: Origin = Arc::new(RwLock::new(None));
             let home: Home = Arc::new(RwLock::new(None));
             let splash = Splash::default();
             let auth = auth::Retry::default();
-            let visible = !std::env::args().any(|argument| argument == AUTOSTART_FLAG);
 
             recent::init(app.handle());
             app.manage(doctor::Doctor::default());
 
-            // The window comes up first now: the update check runs behind it and
-            // can put a question and a progress bar on the loading page, neither
-            // of which has anywhere to go without a window.
+            // The window comes up before `boot`: the chooser and the plugin
+            // panel it can raise, and the progress of anything they install, go
+            // on the loading page, which has nowhere to be without a window.
             let window = build_window(
                 app.handle(),
                 origin.clone(),
@@ -194,11 +209,6 @@ fn main() {
                 auth,
             };
             app.manage(session.clone());
-            let args: Vec<String> = std::env::args().collect();
-            // Development builds only: a shipped app has no business drawing a
-            // made-up failure because of a command-line flag.
-            let doctor_test = cfg!(debug_assertions)
-                && args.iter().any(|argument| argument == DOCTOR_TEST_FLAG);
             // Nothing is bound and no port is open for a machine that has never
             // paired a phone; this is the state the button on the titlebar
             // reaches. One that has goes straight back up — the pairing outlives
@@ -318,6 +328,9 @@ fn shut_down(handle: &tauri::AppHandle, server: &Mutex<Option<server::Server>>) 
     // `cloudflared` holding a connection to Cloudflare's edge. See
     // `remote::shutdown`.
     remote::shutdown(handle);
+    // A `dsh web` started before the window that the boot has not adopted yet
+    // is not in `server`. See [`early::abandon`].
+    early::abandon();
     if let Some(child) = server.lock().unwrap().as_mut() {
         child.stop();
     }
@@ -1370,37 +1383,40 @@ impl Drop for Busy {
 /// Settle which dsh this launch runs, start it, and hand the window over to it.
 ///
 /// One background thread for the whole sequence, because the whole sequence is
-/// blocking and ordered: the update check waits on npm, the question it can
-/// raise waits on the user, the download that may follow runs for minutes, and
-/// only once all of that is behind us is there a server to wait for. None of it
-/// belongs on the main thread.
+/// blocking and ordered: the chooser waits on the user, the install it can lead
+/// to runs for minutes, then there is a server to wait for — and after that the
+/// dsh update check, which waits on npm and possibly on the user again. None of
+/// it belongs on the main thread.
 fn boot(app: tauri::AppHandle, window: WebviewWindow, session: Session) {
     // Nothing else can have it yet: this runs from `setup`, before the event
     // loop that would deliver a click on the tray's update item.
     BUSY.store(true, Ordering::SeqCst);
 
     std::thread::spawn(move || {
-        let _busy = Busy;
-        // The update check is skipped entirely on a login-item launch, which is
-        // sitting in the tray with nobody looking at it: a modal asking about a
-        // 185 MB download, from an app the user never opened, belongs to no
-        // window on screen. The next launch someone actually asks for does the
-        // check.
-        //
-        // The chooser is not skippable the same way. A login-item launch with
+        let busy = Busy;
+
+        // A dsh already started, before the window existed, by a launch on which
+        // every pre-start step below had nothing to ask. Those steps are then
+        // behind us — `early` ran the ones that do anything — and each of them
+        // is skipped here. `None` is the ordinary path, unchanged. See [`early`].
+        let early = early::take();
+
+        // The chooser cannot be skipped on a login-item launch: one with
         // nothing runnable cannot sit in the tray — there is nothing to run
         // behind the icon — so the window comes up and the question is asked.
         // The visible-launch path reaches the same place through `gate`, which
-        // runs the update check first and hands off to `setup::present` when
-        // there is no dsh, or one behind a Node too old to run it; the autostart
-        // path asks `dsh::needs_setup` the same question and goes straight
-        // there.
+        // hands off to `setup::present` when there is no dsh, or one behind a
+        // Node too old to run it; the autostart path asks `dsh::needs_setup` the
+        // same question and goes straight there. The dsh update check is not on
+        // this path at all any more: it runs once dsh is serving, below.
         //
         // False means the app is quitting and took the install running under
         // this call down with it. Starting a server now would be starting one
         // for a process that is already on its way out.
         let report = reporter(&session.splash, &window);
-        if window_is_visible(&app) {
+        if early.is_some() {
+            // Settled before the spawn: there was a runnable dsh.
+        } else if window_is_visible(&app) {
             if !dsh::gate(&app, &report) {
                 return;
             }
@@ -1426,7 +1442,11 @@ fn boot(app: tauri::AppHandle, window: WebviewWindow, session: Session) {
         // above is: nobody is looking, and this can reach the network — an
         // absent pnpm is an `npm install -g` away. The next launch someone
         // actually asks for does it.
-        let adoption_failed = window_is_visible(&app) && plugins::adopt(&app, &report);
+        //
+        // Already run by an early start, which only goes ahead when this would
+        // install nothing — so there is no failure to carry forward from it.
+        let adoption_failed =
+            early.is_none() && window_is_visible(&app) && plugins::adopt(&app, &report);
 
         // Once, on the launch that first has a dsh to add plugins to — and once
         // more for an install that predates the panel existing. It is shown
@@ -1444,15 +1464,69 @@ fn boot(app: tauri::AppHandle, window: WebviewWindow, session: Session) {
         // Marked as shown before it is shown: a panel that crashes the launch it
         // appears on should not appear on the next one too. What happens next is
         // the panel's — see [`leave_plugins`].
-        if window_is_visible(&app) && (adoption_failed || !plugins::guided(&app)) {
+        //
+        // An early start does not happen on a launch this is due on, so one
+        // that happened means it is not.
+        if early.is_none() && window_is_visible(&app) && (adoption_failed || !plugins::guided(&app))
+        {
             plugins::mark_guided(&app);
             show_plugins(&app, &session, true);
             return;
         }
 
-        start_serving(&app, &window, &session);
+        serve_started(&app, &window, &session, early);
+
+        // The window belongs to dsh now. What follows is a wait on the network
+        // and then possibly on the user, and holding the guard through it would
+        // turn away a click on "update dsh" or "reload plugins" for no reason.
+        drop(busy);
+
+        // Skipped on a login-item launch, which is sitting in the tray with
+        // nobody looking at it: a modal asking about a 185 MB download, from an
+        // app the user never opened, belongs to no window on screen. The next
+        // launch someone actually asks for does the check.
+        if window_is_visible(&app) {
+            update_dsh_in_background(&app, &session);
+        }
+
+        // After the dsh question is settled, not beside it: there is one dialog
+        // slot, and the app updater's offer arriving while the dsh one is up
+        // would replace it (or be replaced by it), losing one of the two.
         check_for_updates(&app);
     });
+}
+
+/// Ask npm whether there is a newer dsh while the installed one is already
+/// serving the window, and on a yes take it down, update it and start it again.
+///
+/// This used to happen before the server started, on the loading page — about
+/// ten seconds of "Checking for a dsh update…" every six hours, for an answer
+/// that is almost always "no". See [`dsh::check_in_background`]. Blocks, so the
+/// caller is already off the main thread.
+fn update_dsh_in_background(app: &tauri::AppHandle, session: &Session) {
+    let Some((prefix, installed)) = dsh::check_in_background(app) else {
+        return;
+    };
+
+    // Claimed only now, after the user said yes: the network and the dialog
+    // were not worth turning anything else away for. Something that got in
+    // first — an update from the menu, a plugin change restarting the server —
+    // owns the server, and a second restart racing it is what the guard exists
+    // to stop.
+    if BUSY.swap(true, Ordering::SeqCst) {
+        dsh::note(
+            app,
+            t!("请稍等", "One moment"),
+            t!(
+                "dsh 正在启动或更新中。等它忙完后，可以在菜单里选「更新 dsh」。",
+                "dsh is starting or updating. Once it has finished, choose \"Update dsh\" from the menu."
+            ),
+        );
+        return;
+    }
+    let _busy = Busy;
+
+    reinstall_dsh(app, session, &prefix, &installed);
 }
 
 /// Update dsh because the user asked for it, with the server down for the
@@ -1566,6 +1640,87 @@ fn reinstall_dsh(
 /// Start `dsh web` and hand the window over to it. Blocks until it is serving or
 /// has given up, reporting either onto the loading page.
 fn start_serving(app: &tauri::AppHandle, window: &WebviewWindow, session: &Session) {
+    serve_started(app, window, session, None);
+}
+
+/// [`start_serving`], for a caller that may already hold a `dsh web` started by
+/// [`early`] before the window existed. That start ran or ruled out every step
+/// here that comes before the spawn — no import to offer, the audit done, safe
+/// mode off — so with one in hand this only draws the status line and waits
+/// for it. `None` is [`start_serving`] exactly.
+fn serve_started(
+    app: &tauri::AppHandle,
+    window: &WebviewWindow,
+    session: &Session,
+    early: Option<early::Started>,
+) {
+    let (cleared, spawned) = match early {
+        Some(started) => (started.cleared, Some((started.server, started.events))),
+        None => (prepare_start(app, window, session), None),
+    };
+
+    // And again on every start for as long as safe mode lasts, rather than only
+    // on the way into it: dsh reconciles the layer stack after any plugin change
+    // pnpm completes, which puts back every plugin the user did not remove. See
+    // [`plugins::engage`].
+    //
+    // The recorded set and not every plugin: a launch that widened a repair
+    // aimed at one plugin into an outage across all of them would be undoing
+    // the user's answer on their behalf.
+    //
+    // Never with an early start in hand: that only goes ahead with safe mode
+    // off, and engaging it now would be rewriting the stack under a dsh that is
+    // already reading it.
+    let safe = spawned.is_none() && plugins::safe(app);
+    if safe {
+        if let Err(why) = plugins::engage_recorded(app) {
+            eprintln!("dsh-desktop: could not keep the plugins off the layer stack: {why}");
+        }
+    }
+
+    announce_start(window, session, safe, &cleared);
+
+    let started = match spawned {
+        Some(started) => Ok(started),
+        None => server::start(app, None),
+    };
+    match started {
+        Ok((child, events)) => {
+            *session.server.lock().unwrap() = Some(child);
+            if serve(window, &session.origin, &session.splash, &session.auth, &events) {
+                watch(window, session, events);
+            }
+        }
+        // Not a failed download: that ends in the setup panel with the reason,
+        // and never gets here. What gets here is a dsh the gate found that was
+        // gone or unrunnable by the time it was spawned — on Windows most often
+        // an antivirus quarantining it. A restart with no dsh goes back to the
+        // setup panel, which can install it again.
+        Err(error) => session.splash.fail(
+            window,
+            t!("启动 dsh 失败", "Could not start dsh"),
+            &t!(
+                "无法执行 dsh：{}\n\n\
+                 dsh 不见了或无法运行。如果装了杀毒软件（Windows 安全中心、360、火绒等），\
+                 多半是它把 dsh 的文件隔离了：请把 {} 加进杀毒软件的排除项或信任区，\
+                 然后重启应用，在弹出的运行环境面板里重新安装。",
+                "dsh could not be executed: {}\n\n\
+                 It is missing or cannot run. If an antivirus is installed \
+                 (Windows Security, 360, Huorong…), it has most likely quarantined \
+                 dsh's files: add {} to its exclusions or trusted list, then restart \
+                 the app and install again from the runtime panel that comes up.",
+                error,
+                dsh::app_dir(app).map_or_else(String::new, |dir| dir.display().to_string())
+            ),
+        ),
+    }
+}
+
+/// The steps before an ordinary spawn that write to the profile: the Desktop
+/// import and the plugin audit. Answers with what the audit cleared, for the
+/// status line. [`early`] runs the same audit, and only goes ahead when the
+/// import has nothing to ask.
+fn prepare_start(app: &tauri::AppHandle, window: &WebviewWindow, session: &Session) -> Vec<String> {
     // First, with dsh down: the import writes the profile and may install
     // plugins. See [`desktop_import`].
     desktop_import::offer(app, window_is_visible(app), &reporter(&session.splash, window));
@@ -1581,23 +1736,13 @@ fn start_serving(app: &tauri::AppHandle, window: &WebviewWindow, session: &Sessi
     // after one that inexplicably did not. Folded into the line the start was
     // going to draw anyway rather than shown first and overwritten a moment
     // later, which is a message nobody can read.
-    let cleared = plugins::audit(app);
+    plugins::audit(app)
+}
 
-    // And again on every start for as long as safe mode lasts, rather than only
-    // on the way into it: dsh reconciles the layer stack after any plugin change
-    // pnpm completes, which puts back every plugin the user did not remove. See
-    // [`plugins::engage`].
-    //
-    // The recorded set and not every plugin: a launch that widened a repair
-    // aimed at one plugin into an outage across all of them would be undoing
-    // the user's answer on their behalf.
-    let safe = plugins::safe(app);
-    if safe {
-        if let Err(why) = plugins::engage_recorded(app) {
-            eprintln!("dsh-desktop: could not keep the plugins off the layer stack: {why}");
-        }
-    }
-
+/// The loading page's line for a start that is under way: what is set aside
+/// in safe mode, or what the audit cleared, or neither.
+fn announce_start(window: &WebviewWindow, session: &Session, safe: bool, cleared: &[String]) {
+    let app = window.app_handle();
     session.splash.status(
         window,
         &if safe {
@@ -1635,37 +1780,6 @@ fn start_serving(app: &tauri::AppHandle, window: &WebviewWindow, session: &Sessi
         },
     );
     session.splash.progress(window, -1.0);
-
-    match server::start(app, None) {
-        Ok((child, events)) => {
-            *session.server.lock().unwrap() = Some(child);
-            if serve(window, &session.origin, &session.splash, &session.auth, &events) {
-                watch(window, session, events);
-            }
-        }
-        // Not a failed download: that ends in the setup panel with the reason,
-        // and never gets here. What gets here is a dsh the gate found that was
-        // gone or unrunnable by the time it was spawned — on Windows most often
-        // an antivirus quarantining it. A restart with no dsh goes back to the
-        // setup panel, which can install it again.
-        Err(error) => session.splash.fail(
-            window,
-            t!("启动 dsh 失败", "Could not start dsh"),
-            &t!(
-                "无法执行 dsh：{}\n\n\
-                 dsh 不见了或无法运行。如果装了杀毒软件（Windows 安全中心、360、火绒等），\
-                 多半是它把 dsh 的文件隔离了：请把 {} 加进杀毒软件的排除项或信任区，\
-                 然后重启应用，在弹出的运行环境面板里重新安装。",
-                "dsh could not be executed: {}\n\n\
-                 It is missing or cannot run. If an antivirus is installed \
-                 (Windows Security, 360, Huorong…), it has most likely quarantined \
-                 dsh's files: add {} to its exclusions or trusted list, then restart \
-                 the app and install again from the runtime panel that comes up.",
-                error,
-                dsh::app_dir(app).map_or_else(String::new, |dir| dir.display().to_string())
-            ),
-        ),
-    }
 }
 
 /// What [`dsh::gate`] and [`dsh::update`] write their progress through.

@@ -1821,6 +1821,18 @@ pub fn signalling(app: &AppHandle) -> bool {
     installed_in(&manifest).contains(SIGNAL) && bundles_in(&manifest).iter().any(|on| on == SIGNAL)
 }
 
+/// Whether [`adopt`] would run without installing anything, and so without
+/// putting a line on the loading page or reaching the network: the plugin is
+/// already in, or the one offer has been spent. Then it answers `false` (no
+/// failure to raise the panel over) and touches nothing but files.
+///
+/// Asked by [`crate::early`], which runs `adopt` before there is a window and
+/// may only do so when this holds. Kept beside `adopt` so the two cannot drift:
+/// it is `adopt`'s two early returns, in order.
+pub fn adopt_is_quiet(app: &AppHandle) -> bool {
+    signalling(app) || remembered(app, ADOPTED)
+}
+
 /// Put [`SIGNAL`] in, once, on the first launch that finds it missing — and
 /// keep the staged copy of it current on every launch after that.
 ///

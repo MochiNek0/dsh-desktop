@@ -123,10 +123,10 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an answer from the registry is treated as still true.
 ///
-/// Without this the check *waits for the answer* — up to [`CHECK_TIMEOUT`] of a
-/// loading page, before dsh has been allowed to start, on every single launch.
-/// Once every few hours is enough to put a new release in front of someone the
-/// same day they could have had it, and the other launches go straight through.
+/// The check no longer holds up the boot (see [`check_in_background`]), but it
+/// is still an npm process and a trip to the registry on every launch for no
+/// news. Once every few hours is enough to put a new release in front of
+/// someone the same day they could have had it.
 ///
 /// Only a check that got an answer counts, so a failure retries on the next
 /// launch rather than being remembered for six hours.
@@ -913,9 +913,9 @@ fn node_version(printed: &str) -> Option<Version> {
 /// Whether this machine has to be asked about before anything can be started:
 /// no dsh at all, or a dsh behind a Node below [`NODE_MINIMUM`].
 ///
-/// [`gate`] asks the two halves itself, because it has the answer to the first
-/// in hand either way. This is for the autostart path in `main`, which does not
-/// run the gate and must not reach a different conclusion than it would have.
+/// [`gate`] is this plus the chooser. The autostart path in `main` asks it
+/// directly, because it does not run the gate and must not reach a different
+/// conclusion than it would have.
 pub fn needs_setup(app: &AppHandle) -> bool {
     current(app).is_none() || !node_is_new_enough(app)
 }
@@ -930,65 +930,85 @@ pub type Report<'a> = dyn Fn(&str, f64) + 'a;
 /// Returns `true` to go ahead and boot, which is every outcome except a user who
 /// quit — at the chooser, or while an install it started was still running.
 ///
-/// Everything that can hold this up is bounded except the user: the check has
-/// [`CHECK_TIMEOUT`], and a check that fails or times out boots what is already
-/// on disk. The dialogs block, so this must run off the main thread.
+/// Nothing to run, or a dsh behind a Node too old to run it, goes to the
+/// chooser: rather than install one unasked — which on a machine that already
+/// had a Node, just not the one this app would have picked, could put a second
+/// beside it — [`setup::present`] lists every Node on the machine and lets the
+/// user choose. The second half matters as much as the first: without it the
+/// chooser only ever reaches machines with no dsh at all, and never the ones an
+/// older version of this app installed a dsh onto beside a Node nobody checked.
+///
+/// The update check is not here any more; see [`check_in_background`]. It is an
+/// `npm view` — about ten seconds of npm starting up, and up to
+/// [`CHECK_TIMEOUT`] of network — and it used to be that long on the loading
+/// page before dsh was even allowed to start, every time the six hours were up.
+/// A working dsh is on disk either way, so it runs first and the question comes
+/// after.
+///
+/// The chooser blocks, so this must run off the main thread.
 pub fn gate(app: &AppHandle, report: &Report) -> bool {
-    let Some(installed) = current(app) else {
-        // Nothing to run. Rather than install one unasked — which on a machine
-        // that already had a Node, just not the one this script would have
-        // picked, could put a second beside it — ask. [`setup::present`] lists
-        // every Node on the machine and lets the user choose: switch to one that
-        // already has dsh, install dsh into one, or install a fresh Node.
-        return crate::setup::present(app, report);
-    };
+    !needs_setup(app) || crate::setup::present(app, report)
+}
 
-    // A dsh that is here but cannot run: same question, same chooser. Without
-    // this the whole chooser only ever reaches machines that had no dsh at all,
-    // and the machines this was written for — the ones an older version of this
-    // app installed a dsh onto, beside a Node nobody checked — never see it.
-    if !node_is_new_enough(app) {
-        return crate::setup::present(app, report);
-    }
-
+/// Look for a newer dsh while the one on disk is already serving the window.
+///
+/// Answers with the prefix to install into once the user has agreed, for the
+/// caller to hand to [`update`] with dsh stopped — the same hand-off as
+/// [`requested`], and for the same reason: replacing the tree under a live
+/// server is worse than stopping it first.
+///
+/// Silent unless there is something to say. A check that fails or times out
+/// says nothing and is not recorded, so the next launch tries again; a version
+/// the user skipped is not offered again; and the registry is asked at most once
+/// per [`CHECK_INTERVAL`].
+///
+/// Blocking — npm, then possibly a dialog — so run it off the main thread, and
+/// not while holding the boot's busy guard: nothing about a check that is only
+/// waiting on the network should turn away a menu click.
+pub fn check_in_background(app: &AppHandle) -> Option<(PathBuf, Version)> {
     if checked_recently(app) {
-        return true;
+        return None;
     }
 
-    report(t!("正在检查 dsh 更新…", "Checking for a dsh update…"), -1.0);
+    let installed = current(app)?;
 
     let Some(latest) = latest(app) else {
         eprintln!(
-            "dsh-desktop: could not ask for the latest dsh; using the installed {}",
+            "dsh-desktop: could not ask for the latest dsh; staying on the installed {}",
             installed.version
         );
-        return true;
+        return None;
     };
     mark_checked(app);
 
     if latest <= installed.version || skipped(app).is_some_and(|skipped| skipped == latest) {
-        return true;
+        return None;
     }
 
     // Nothing here can aim an install at that tree, so telling the user is the
     // whole of it — and recording it as skipped is what keeps that to once per
     // release rather than every time the six hours are up.
-    let Some(prefix) = updatable(&installed) else {
+    let Some(prefix) = updatable(&installed).map(Path::to_path_buf) else {
         tell(app, &installed.version, &latest);
         skip(app, &latest);
-        return true;
+        return None;
     };
 
-    if !ask(app, &installed.version, &latest) {
-        skip(app, &latest);
-        return true;
+    // Only a real "no" is written down. With dsh serving, this question shares
+    // the one dialog slot with the app updater and the menu's own "update dsh",
+    // and one of those replacing it — or the page under it navigating away
+    // until the answer times out — is a question nobody answered. Recording
+    // that as skipped would mean this version is never offered again.
+    match ask(app, &installed.version, &latest) {
+        Some(true) => {}
+        Some(false) => {
+            skip(app, &latest);
+            return None;
+        }
+        None => return None,
     }
 
-    // Nothing is running yet, so there is nothing to stop and nothing to restart
-    // for: npm replaces the tree in place and the boot carries straight on into
-    // the new version. A failed update is still a boot: the dsh that was here
-    // before it is the one this launch runs.
-    update(app, prefix, &installed.version, report) != Updated::Quit
+    Some((prefix, installed.version))
 }
 
 /// What the window shows while this is waiting on npm, and `""` when the wait is
@@ -1951,18 +1971,26 @@ fn mode_of<'a>(args: &'a [&'a OsStr]) -> Option<&'a OsStr> {
     args.get(at + 1).copied()
 }
 
-/// Blocking, unlike every other dialog here: the answer decides what this
-/// launch does next, and there is nothing sensible to do until it arrives.
-fn ask(app: &AppHandle, installed: &Version, latest: &Version) -> bool {
-    crate::dialog::confirm(
+/// The question [`check_in_background`] asks, with dsh already serving the
+/// window. Blocking: the answer decides whether the server comes down, and the
+/// background thread asking has nothing else to do until it arrives.
+///
+/// Unlike [`confirm`], turning it down sticks to this version — the user did
+/// not ask for this one, and being re-asked every six hours wears thin fast.
+/// Which is why this is [`crate::dialog::choose`]: `None` is a question that
+/// was replaced or never answered, and must not be written down as a skip.
+fn ask(app: &AppHandle, installed: &Version, latest: &Version) -> Option<bool> {
+    crate::dialog::choose(
         app,
         crate::dialog::Ask {
             title: t!("dsh 有可用更新", "A dsh update is available").to_string(),
             body: t!(
                 "dsh 有新版本 {}（当前 {}）。\n\n\
-                 下载约需 {}。更新期间应用会等待，完成后直接启动。",
+                 下载约需 {}。更新前会先关闭正在运行的 dsh —— \
+                 正在进行的会话会被中断 —— 完成后自动重新启动。",
                 "dsh {} is available (this machine has {}).\n\n\
-                 The download is {}. The app waits for it and then starts.",
+                 The download is {}. The running dsh is stopped first — a session in \
+                 progress will be interrupted — and started again when it is done.",
                 latest,
                 installed,
                 download_size()
