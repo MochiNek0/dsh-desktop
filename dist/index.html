@@ -19,6 +19,7 @@
         --line: #e5e7eb;
         --accent: #4d6bfe;
         --danger: #b42318;
+        --danger-soft: rgba(180, 35, 24, 0.08);
         --panel: #f7f8fa;
         /* The accent, diluted — the wash behind the wordmark. */
         --glow: rgba(77, 107, 254, 0.1);
@@ -31,6 +32,7 @@
           --muted: #9aa0ac;
           --line: #26262e;
           --danger: #f97066;
+          --danger-soft: rgba(249, 112, 102, 0.12);
           --panel: #17171d;
           --glow: rgba(77, 107, 254, 0.16);
         }
@@ -324,18 +326,37 @@
         display: none;
         text-align: left;
       }
+      /* The title carries a pixel "!" on a tinted tile; the words themselves
+         stay in the text colour, so the page reads as a problem with a way
+         out rather than as a wall of red. */
       #error h2 {
+        display: flex;
+        align-items: center;
+        gap: 10px;
         font-size: 15px;
-        margin: 0 0 8px;
-        color: var(--danger);
+        font-weight: 600;
+        margin: 0 0 10px;
+        color: var(--fg);
       }
-      #error pre {
+      #error h2::before {
+        content: '';
+        flex: none;
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background:
+          linear-gradient(var(--danger), var(--danger)) 10px 5px / 2px 8px no-repeat,
+          linear-gradient(var(--danger), var(--danger)) 10px 15px / 2px 2px no-repeat,
+          var(--danger-soft);
+      }
+      #error-detail {
         margin: 0;
         overflow: auto;
         padding: 12px 14px;
         border: 1px solid var(--line);
-        border-radius: 8px;
-        font: 12px/1.5 ui-monospace, Consolas, monospace;
+        border-radius: 10px;
+        background: var(--panel);
+        font: 12px/1.6 ui-monospace, Consolas, monospace;
         color: var(--muted);
         white-space: pre-wrap;
         word-break: break-word;
@@ -362,6 +383,9 @@
       }
       body.failed #error {
         display: block;
+      }
+      body.failed main {
+        width: min(620px, 88vw);
       }
       #error-ask {
         margin: 10px 0 0;
@@ -398,9 +422,17 @@
         font: 13px/1 inherit;
         color: var(--fg);
         white-space: nowrap;
+        transition: background-color 120ms ease, border-color 120ms ease, filter 120ms ease;
       }
       button:hover {
         background: var(--panel);
+      }
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      button:active:not([disabled]) {
+        transform: translateY(0.5px);
       }
       button.primary {
         background: var(--accent);
@@ -446,6 +478,7 @@
         <p id="error-ask"></p>
         <section id="doctor" hidden>
           <header class="doctor-head">
+            <button id="doctor-back" class="doctor-back" type="button"><i class="doctor-chevron" aria-hidden="true"></i></button>
             <span class="doctor-spark" aria-hidden="true"><i></i><i></i><i></i></span>
             <h3 id="doctor-title"></h3>
             <div class="doctor-picker" id="doctor-picker" hidden>
@@ -456,9 +489,15 @@
               <div id="doctor-menu" role="listbox" hidden></div>
             </div>
           </header>
-          <p id="doctor-intro"></p>
-          <ul id="doctor-warnings" hidden></ul>
-          <div id="doctor-chat" role="log" aria-live="polite" hidden></div>
+          <div id="doctor-body">
+            <p id="doctor-intro"></p>
+            <details id="doctor-failure">
+              <summary><span id="doctor-failure-title"></span><span id="doctor-failure-toggle"></span></summary>
+              <pre id="doctor-failure-detail"></pre>
+            </details>
+            <ul id="doctor-warnings" hidden></ul>
+            <div id="doctor-chat" role="log" aria-live="polite" hidden></div>
+          </div>
           <div id="doctor-progress" role="status" hidden>
             <span class="doctor-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
             <span id="doctor-doing"></span>

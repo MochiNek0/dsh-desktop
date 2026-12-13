@@ -83,8 +83,9 @@ editing it. Never edit dsh's installed files or anything in node_modules (refuse
 reinstall, update or remove the plugin instead.
 - A plugin whose files are missing or broken: plugin reinstall. Incompatible with this dsh: \
 plugin update, and remove only if no version works.
-- When you are done, say in one to three sentences what you changed. The app restarts dsh right \
-after your reply to verify it, so do not tell the user to restart.
+- When you are done, say in one to three sentences what you changed and why. The app lists the \
+changed files under your reply with a button to restart dsh and check them, so do not list the \
+files again or explain how to restart.
 - If nothing can be fixed by you after all, change nothing and say what the user must do; you \
 may still offer the buttons in availableActions.";
 

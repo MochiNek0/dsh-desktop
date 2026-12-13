@@ -10,8 +10,8 @@
 //! drawn as buttons. One of them, "let the AI fix it", starts a **repair**
 //! run, which may also change files under DSH_HOME and reinstall or remove a
 //! plugin — every change backed up first (see [`backup`]) and undoable from
-//! the card. When a repair changed something, dsh is restarted right away to
-//! verify it.
+//! the card. When a repair changed something, the card says what, and offers
+//! a button to restart dsh and check it; the restart is the user's to start.
 //!
 //! A repair that restarts dsh is remembered until dsh either comes up
 //! ([`recovered`]) or fails again, in which case the next card carries the
@@ -65,8 +65,10 @@ struct State {
     repairing: bool,
     /// What the run in flight has done so far.
     steps: Vec<String>,
-    /// A repair changed things and dsh is being restarted to verify them.
-    restarting: bool,
+    /// What the repairs since this failure changed, not yet checked by a
+    /// restart. Whichever way dsh is restarted next — the answer's button or
+    /// the page's own — it becomes the [`Attempt`] the model is told about.
+    pending: Option<Vec<String>>,
     /// Kills the running request's Node process when set; see [`cancel`].
     cancel: Option<Arc<AtomicBool>>,
     model: Option<String>,
@@ -153,6 +155,7 @@ impl Role {
     }
 }
 
+#[derive(Clone)]
 struct Message {
     role: Role,
     content: String,
@@ -230,7 +233,7 @@ pub fn record_failure(
     state.checks.clear();
     state.checking = true;
     state.blocked = None;
-    state.restarting = false;
+    state.pending = None;
     state.needs_key = false;
     stop_request(&mut state);
     state.model = None;
@@ -293,6 +296,13 @@ pub fn clear(app: &AppHandle) {
     let running = state.generation;
     state.generation = state.generation.wrapping_add(1);
     state.episode = state.episode.wrapping_add(1);
+    // A repair's changes, restarted from the page's own button rather than
+    // the answer's: still what was tried, should dsh fail again.
+    if let Some(changes) = state.pending.take() {
+        if state.attempt.is_none() {
+            state.attempt = Some(auto_fix_attempt(changes, &Repair::Restart, state.messages.clone()));
+        }
+    }
     if state.busy && state.repairing {
         // Dropped without being set: the run keeps its own handle, so only its
         // time limit still applies.
@@ -313,9 +323,21 @@ pub fn clear(app: &AppHandle) {
     state.checks.clear();
     state.checking = false;
     state.blocked = None;
-    state.restarting = false;
     state.model = None;
     state.network = None;
+}
+
+/// What the model is told, after a restart, about a repair that changed things.
+fn auto_fix_attempt(changes: Vec<String>, then: &Repair, messages: Vec<Message>) -> Attempt {
+    Attempt {
+        label: t!("AI 修复", "the AI's repair").to_string(),
+        previous: json!({
+            "id": "auto-fix",
+            "changes": changes,
+            "thenPressed": then.id(),
+        }),
+        messages,
+    }
 }
 
 /// End the request in flight, if any: its Node process is killed, and its
@@ -502,28 +524,31 @@ fn start(app: &AppHandle, prompt: String, repair: bool) {
         state.repairing = false;
         state.cancel = None;
         let steps = std::mem::take(&mut state.steps);
-        let mut verify = None;
         match result {
             Ok((answer, offer)) => {
                 let (text, repairs) = actions::split(&answer.text, &offer);
                 state.model = Some(answer.model);
                 state.network = answer.network;
-                if !changes.is_empty() {
-                    // dsh is restarted to check the change; a repair the model
-                    // also asked for, such as setting a plugin aside, is how.
+                let actions = if changes.is_empty() {
+                    repairs
+                } else {
+                    // The change is checked by starting dsh again, which is
+                    // left to the user: one button, the restart the model
+                    // also asked for, such as setting a plugin aside, if any.
                     let how = repairs
                         .iter()
                         .find(|repair| repair.restarts())
                         .cloned()
                         .unwrap_or(Repair::Restart);
-                    verify = Some(how);
-                }
+                    state.pending.get_or_insert_with(Vec::new).extend(changes.iter().cloned());
+                    vec![how]
+                };
                 push_message(
                     &mut state,
                     Message {
                         role: Role::Assistant,
                         content: text,
-                        actions: if verify.is_some() { Vec::new() } else { repairs },
+                        actions,
                         steps,
                         changes: changes.clone(),
                     },
@@ -543,42 +568,9 @@ fn start(app: &AppHandle, prompt: String, repair: bool) {
                 push_message(&mut state, message);
             }
         }
-        if let Some(how) = &verify {
-            state.restarting = true;
-            let messages = std::mem::take(&mut state.messages);
-            // The card keeps showing the answer while dsh restarts.
-            state.messages = messages
-                .iter()
-                .map(|message| Message {
-                    role: message.role,
-                    content: message.content.clone(),
-                    actions: Vec::new(),
-                    steps: message.steps.clone(),
-                    changes: message.changes.clone(),
-                })
-                .collect();
-            let changed = messages
-                .last()
-                .map(|message| message.changes.clone())
-                .unwrap_or_default();
-            state.attempt = Some(Attempt {
-                label: t!("AI 修复", "the AI's repair").to_string(),
-                previous: json!({
-                    "id": "auto-fix",
-                    "changes": changed,
-                    "thenPressed": how.id(),
-                }),
-                messages,
-            });
-        }
         let next = render(&state);
         drop(state);
         push(&app, &next);
-        if let Some(how) = verify {
-            // Long enough to read what was changed before the page moves on.
-            std::thread::sleep(Duration::from_millis(1500));
-            how.perform(&app);
-        }
     });
 }
 
@@ -602,10 +594,13 @@ pub fn act(app: &AppHandle, id: &str, plugin: Option<&str>) {
     }
     if repair.restarts() {
         let messages = std::mem::take(&mut state.messages);
-        state.attempt = Some(Attempt {
-            label: repair.label(),
-            previous: repair.to_json(),
-            messages,
+        state.attempt = Some(match state.pending.take() {
+            Some(changes) => auto_fix_attempt(changes, &repair, messages),
+            None => Attempt {
+                label: repair.label(),
+                previous: repair.to_json(),
+                messages,
+            },
         });
     }
     drop(state);
@@ -642,6 +637,9 @@ pub fn undo(app: &AppHandle) {
         state.undoing = false;
         if !state.busy {
             state.steps.clear();
+        }
+        if result.is_ok() && state.undo.is_empty() {
+            state.pending = None;
         }
         let message = match result {
             Ok(undone) if state.undo.is_empty() => Message::new(
@@ -945,7 +943,7 @@ fn view(state: &State) -> Value {
         "messages": state.messages.iter().enumerate().map(|(index, message)| json!({
             "role": message.role.as_str(),
             "content": message.content,
-            "actions": if Some(index) == latest_answer && !state.restarting {
+            "actions": if Some(index) == latest_answer {
                 message.actions.iter().map(Repair::to_json).collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -965,8 +963,7 @@ fn view(state: &State) -> Value {
         } else {
             state.steps.clone()
         },
-        "restarting": state.restarting,
-        "canUndo": !state.undo.is_empty() && !occupied(state) && !state.restarting,
+        "canUndo": !state.undo.is_empty() && !occupied(state),
         "models": state.models.iter().map(|model| json!({
             "id": model["id"],
             "name": model["name"],
@@ -1072,21 +1069,34 @@ mod tests {
     }
 
     #[test]
-    fn no_buttons_and_no_undo_while_dsh_restarts_to_verify() {
+    fn a_repair_waits_for_the_user_to_restart() {
         let mut answer = message(Role::Assistant, "fixed");
         answer.actions = vec![Repair::Restart];
         answer.changes = vec!["edited a".into()];
         let state = State {
             failure: Some(failure()),
             messages: vec![answer],
-            restarting: true,
+            pending: Some(vec!["edited a".into()]),
             undo: vec![PathBuf::from("backup")],
             ..State::default()
         };
         let view = view(&state);
-        assert_eq!(view["messages"][0]["actions"], json!([]));
+        assert_eq!(view["messages"][0]["actions"][0]["id"], "restart");
         assert_eq!(view["messages"][0]["changes"][0], "edited a");
-        assert_eq!(view["canUndo"], false);
+        assert_eq!(view["canUndo"], true);
+    }
+
+    #[test]
+    fn the_changes_become_the_attempt_however_dsh_is_restarted() {
+        let attempt = auto_fix_attempt(
+            vec!["edited a".into()],
+            &Repair::Restart,
+            vec![message(Role::User, "why")],
+        );
+        assert_eq!(attempt.previous["id"], "auto-fix");
+        assert_eq!(attempt.previous["changes"][0], "edited a");
+        assert_eq!(attempt.previous["thenPressed"], "restart");
+        assert_eq!(attempt.messages.len(), 1);
     }
 
     #[test]
