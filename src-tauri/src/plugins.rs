@@ -1569,6 +1569,27 @@ pub fn rescuable(app: &AppHandle) -> bool {
     !installed_bundles(&profile_manifest(app)).is_empty()
 }
 
+/// The plugins safe mode can take off, with the range pnpm recorded and the
+/// version actually on disk — what the repair doctor shows its model, and the
+/// whole of what it may offer to set aside one at a time.
+pub fn inventory(app: &AppHandle) -> Vec<(String, String, Option<String>)> {
+    let manifest = profile_manifest(app);
+    let ranges: std::collections::HashMap<String, String> =
+        dependencies_in(&manifest).into_iter().collect();
+    let modules = profile_dir(app).join("node_modules");
+    installed_bundles(&manifest)
+        .into_iter()
+        .map(|name| {
+            let version = std::fs::read_to_string(modules.join(&name).join("package.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|package| package.get("version")?.as_str().map(str::to_string));
+            let range = ranges.get(&name).cloned().unwrap_or_default();
+            (name, range, version)
+        })
+        .collect()
+}
+
 /// The layer stack minus dsh's own; see [`IN_BOX`]. Everything left got there
 /// because somebody installed it, and it is the whole of what safe mode takes
 /// off.

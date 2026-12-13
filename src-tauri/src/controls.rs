@@ -363,6 +363,26 @@ pub enum Action {
     /// loading page's second button, offered on a dsh that would not come up;
     /// see [`crate::plugins::engage_safe`].
     SafeStart,
+    /// One question for the failure-only repair assistant. The text is bounded
+    /// in [`action`] and again in [`crate::doctor::ask`].
+    DoctorAsk(String),
+    /// Open the bootstrap log from the doctor card.
+    DoctorLogs,
+    /// Open the profile configuration from the doctor card.
+    DoctorConfig,
+    /// A repair button under the doctor's latest answer: an id from
+    /// [`crate::doctor::act`]'s list, and the plugin it names, if any.
+    DoctorAct(String, Option<String>),
+    /// Stop waiting for the doctor's answer, and its Node process with it.
+    DoctorCancel,
+    /// The doctor card's model picker: a configured model's id, or empty for
+    /// dsh's own default. Checked against the list in [`crate::doctor::choose`].
+    DoctorModel(String),
+    /// Put back what the doctor's last repair changed.
+    DoctorUndo,
+    /// A DeepSeek API key typed on the doctor card, or empty to forget it.
+    /// Checked and held in [`crate::doctor::set_key`]; never logged.
+    DoctorKey(String),
     /// Replace the profile's wildcard webserver host with loopback and start
     /// again. The loading page's third button, offered only on that failure;
     /// see [`crate::wildcard`].
@@ -488,6 +508,21 @@ pub fn action(url: &Url) -> Option<Action> {
         "terminal" => Some(Action::Terminal),
         "restart-dsh" => Some(Action::RestartDsh),
         "safe-start" => Some(Action::SafeStart),
+        "doctor-ask" => url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "text").then(|| value.into_owned()))
+            .map(|text| Action::DoctorAsk(text.chars().take(4000).collect())),
+        "doctor-logs" => Some(Action::DoctorLogs),
+        "doctor-config" => Some(Action::DoctorConfig),
+        "doctor-act" => query(url, "id").map(|id| Action::DoctorAct(id, query(url, "plugin"))),
+        "doctor-cancel" => Some(Action::DoctorCancel),
+        "doctor-model" => Some(Action::DoctorModel(
+            query(url, "id").unwrap_or_default().chars().take(300).collect(),
+        )),
+        "doctor-undo" => Some(Action::DoctorUndo),
+        "doctor-key" => Some(Action::DoctorKey(
+            query(url, "key").unwrap_or_default().chars().take(300).collect(),
+        )),
         "fix-host" => Some(Action::FixHost),
         "plugins-stalled" => Some(Action::PluginsStalled(said(url))),
         "safe-off" => Some(Action::SafeOff),
@@ -567,6 +602,14 @@ fn is_web_link(target: &str) -> bool {
 /// is where the names of the plugins that did not come up are. Nothing is read
 /// out of it here — [`crate::plugins::blamed`] is what decides what it means,
 /// and an absent or empty one is simply a report with no names in it.
+/// One query parameter, `None` when it is missing or empty.
+fn query(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn said(url: &Url) -> String {
     url.query_pairs()
         .find(|(key, _)| key == "said")
@@ -644,6 +687,30 @@ pub fn perform(app: &AppHandle, action: Action) {
         Action::Channel => return crate::open_channel(app),
         Action::RestartDsh => return crate::restart_dsh(app, false),
         Action::SafeStart => return crate::safe_start(app),
+        Action::DoctorAsk(text) => return crate::doctor::ask(app, text),
+        Action::DoctorLogs => return crate::dsh::open_logs(app),
+        Action::DoctorAct(id, plugin) => {
+            return crate::doctor::act(app, &id, plugin.as_deref())
+        }
+        // Shown in its folder rather than opened: a `.yml` often has no app to
+        // open it on Windows, and the card should not steer anyone into
+        // editing YAML by hand. The folder still opens when the file is gone.
+        Action::DoctorConfig => {
+            let profile = crate::plugins::profile_dir(app);
+            let file = profile.join("cordis.patch.yml");
+            let shown = if file.is_file() {
+                app.opener().reveal_item_in_dir(&file)
+            } else {
+                app.opener().open_path(profile.to_string_lossy(), None::<&str>)
+            };
+            if let Err(error) = shown {
+                eprintln!("dsh-desktop: could not show the profile configuration: {error}");
+            }
+        }
+        Action::DoctorCancel => return crate::doctor::cancel(app),
+        Action::DoctorModel(id) => return crate::doctor::choose(app, &id),
+        Action::DoctorUndo => return crate::doctor::undo(app),
+        Action::DoctorKey(key) => return crate::doctor::set_key(app, &key),
         Action::FixHost => return crate::fix_host(app),
         Action::PluginsStalled(said) => return crate::plugins_stalled(app, &said),
         Action::SafeOff => return crate::safe_off(app),
@@ -2518,6 +2585,59 @@ mod tests {
 
         let url_no_param = Url::parse("dsh-window://open").unwrap();
         assert!(action(&url_no_param).is_none());
+    }
+
+    #[test]
+    fn parses_doctor_question() {
+        let url = Url::parse("dsh-window://doctor-ask?text=check%20proxy").unwrap();
+        match action(&url) {
+            Some(Action::DoctorAsk(text)) => assert_eq!(text, "check proxy"),
+            _ => panic!("expected Action::DoctorAsk"),
+        }
+    }
+
+    #[test]
+    fn parses_doctor_repairs() {
+        match action(&Url::parse("dsh-window://doctor-act?id=disable-plugin&plugin=%40x%2Fy").unwrap()) {
+            Some(Action::DoctorAct(id, plugin)) => {
+                assert_eq!(id, "disable-plugin");
+                assert_eq!(plugin.as_deref(), Some("@x/y"));
+            }
+            _ => panic!("expected Action::DoctorAct"),
+        }
+        match action(&Url::parse("dsh-window://doctor-act?id=restart&plugin=").unwrap()) {
+            Some(Action::DoctorAct(id, None)) => assert_eq!(id, "restart"),
+            _ => panic!("expected Action::DoctorAct without a plugin"),
+        }
+        assert!(action(&Url::parse("dsh-window://doctor-act").unwrap()).is_none());
+    }
+
+    #[test]
+    fn parses_doctor_utility_actions() {
+        assert!(matches!(
+            action(&Url::parse("dsh-window://doctor-logs").unwrap()),
+            Some(Action::DoctorLogs)
+        ));
+        assert!(matches!(
+            action(&Url::parse("dsh-window://doctor-config").unwrap()),
+            Some(Action::DoctorConfig)
+        ));
+        assert!(matches!(
+            action(&Url::parse("dsh-window://doctor-cancel").unwrap()),
+            Some(Action::DoctorCancel)
+        ));
+        assert!(matches!(
+            action(&Url::parse("dsh-window://doctor-undo").unwrap()),
+            Some(Action::DoctorUndo)
+        ));
+        match action(&Url::parse("dsh-window://doctor-model?id=nvidia%2Fopenai%2Fgpt-oss-120b").unwrap()) {
+            Some(Action::DoctorModel(id)) => assert_eq!(id, "nvidia/openai/gpt-oss-120b"),
+            _ => panic!("expected Action::DoctorModel"),
+        }
+        assert!(matches!(
+            action(&Url::parse("dsh-window://doctor-model").unwrap()),
+            Some(Action::DoctorModel(id)) if id.is_empty()
+        ));
     }
 
     /// Every row this script draws — the menu's and the settings card's alike

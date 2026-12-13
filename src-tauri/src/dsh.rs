@@ -93,7 +93,7 @@ const NODE: &[&str] = &["node.exe", "node"];
 /// `install-deps.sh`; [`tests::the_floor_matches_the_scripts`] is what keeps the
 /// three from drifting. The scripts decide which Nodes the chooser offers; this
 /// copy decides whether a machine that already has a dsh is asked at all.
-const NODE_MINIMUM: &str = "22.19.0";
+pub(crate) const NODE_MINIMUM: &str = "22.19.0";
 
 /// What a dsh install costs over the wire. Quoted to the user before they agree
 /// to it, because it is a lot. Measured, not estimated: 587 packages, 185 MB of
@@ -889,7 +889,7 @@ fn node_is_new_enough(app: &AppHandle) -> bool {
 /// Whether `node` is at or above [`NODE_MINIMUM`]. `None` when it cannot be
 /// asked — the binary will not run, will not answer in time, or prints something
 /// that is not a version — which every caller reads as "not grounds to act".
-fn meets_floor(node: &Path) -> Option<bool> {
+pub(crate) fn meets_floor(node: &Path) -> Option<bool> {
     let mut command = Command::new(node);
     command.arg("--version").stdin(Stdio::null());
     unbundle(&mut command);

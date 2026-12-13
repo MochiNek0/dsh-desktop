@@ -13,6 +13,7 @@ mod controls;
 mod cookies;
 mod desktop_import;
 mod dialog;
+mod doctor;
 mod dsh;
 mod folder;
 mod login_env;
@@ -24,6 +25,7 @@ mod placement;
 mod plugins;
 mod recent;
 mod remote;
+mod scrollbars;
 mod server;
 mod settings;
 mod setup;
@@ -89,6 +91,10 @@ const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
 /// the machine did, not because anyone asked to see it, so it waits in the tray
 /// with dsh already running behind it.
 const AUTOSTART_FLAG: &str = "--autostart";
+
+/// Open the failure page with a synthetic error so the repair doctor can be
+/// tried without breaking the user's real dsh profile.
+const DOCTOR_TEST_FLAG: &str = "--doctor-test";
 
 /// What the boot and a dsh update both work on: the window's loading page, the
 /// origin navigation is judged against, and the server that is running or about
@@ -164,6 +170,7 @@ fn main() {
             let visible = !std::env::args().any(|argument| argument == AUTOSTART_FLAG);
 
             recent::init(app.handle());
+            app.manage(doctor::Doctor::default());
 
             // The window comes up first now: the update check runs behind it and
             // can put a question and a progress bar on the loading page, neither
@@ -187,35 +194,56 @@ fn main() {
                 auth,
             };
             app.manage(session.clone());
+            let args: Vec<String> = std::env::args().collect();
+            // Development builds only: a shipped app has no business drawing a
+            // made-up failure because of a command-line flag.
+            let doctor_test = cfg!(debug_assertions)
+                && args.iter().any(|argument| argument == DOCTOR_TEST_FLAG);
             // Nothing is bound and no port is open for a machine that has never
             // paired a phone; this is the state the button on the titlebar
             // reaches. One that has goes straight back up — the pairing outlives
             // the process now, and a pairing with no socket under it is a phone
             // looking at a refused connection. See [`remote::resume`].
             app.manage(remote::Remote::new(app.handle().clone()));
-            remote::resume(app.handle());
-
-            // Once a launch, and only for someone who has the patch switched
-            // on, so that a fix for a newer dsh reaches them without waiting
-            // for a release of this app. Quiet: they did not ask for it, and
-            // the stylesheet already on disk is what the phone uses meanwhile.
-            // See [`remote::refresh_patch`].
-            remote::refresh_patch(app.handle(), false);
+            if !doctor_test {
+                remote::resume(app.handle());
+                remote::refresh_patch(app.handle(), false);
+            }
 
             build_tray(app.handle())?;
             shortcut::init(app.handle());
 
             // A folder this launch was asked to open waits in `folder` for dsh
-            // and the plugin to come up.
-            let args: Vec<String> = std::env::args().collect();
-            if let Some(dir) = std::env::current_dir()
-                .ok()
-                .and_then(|cwd| folder::requested(&args, &cwd))
-            {
-                folder::open(app.handle(), dir);
-            }
+            // and the plugin to come up. The explicit doctor test flag skips the
+            // real boot entirely: it draws the normal failure page with a
+            // synthetic error, using the real profile for the AI call.
+            if doctor_test {
+                let handle = app.handle().clone();
+                let target = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    reveal(&target);
+                    session.splash.failed(
+                        &window,
+                        t!("Doctor 测试模式", "Doctor test mode"),
+                        t!(
+                            "这是用于验证自修复卡片的模拟启动失败。点击“AI 诊断”即可测试 DSH 已配置的 AI；环境检查按当前机器显示。",
+                            "This is a synthetic startup failure for testing the repair card. Press \"AI diagnosis\" to use the AI configured in DSH; the environment checks reflect this machine."
+                        ),
+                        true,
+                        true,
+                        false,
+                    );
+                });
+            } else {
+                if let Some(dir) = std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| folder::requested(&args, &cwd))
+                {
+                    folder::open(app.handle(), dir);
+                }
 
-            boot(app.handle().clone(), window, session);
+                boot(app.handle().clone(), window, session);
+            }
 
             Ok(())
         })
@@ -364,6 +392,8 @@ fn build_window(
         // interception off and let the HTML5 events through.
         .disable_drag_drop_handler()
         .initialization_script(controls::script())
+        // Thin, vertical-only scrollbars that show while scrolling; see `scrollbars`.
+        .initialization_script(scrollbars::script())
         // Turns the page's own `Notification` calls into real ones.
         .initialization_script(notify::script())
         // The plugin panel, drawn over whatever page is showing when it is
@@ -1655,6 +1685,7 @@ fn reporter<'a>(splash: &'a Splash, window: &'a WebviewWindow) -> impl Fn(&str, 
 /// before the child is killed, so there is no window in which the watcher could
 /// read the old number.
 fn stop_server(app: &tauri::AppHandle, session: &Session) {
+    doctor::clear(app);
     session.epoch.fetch_add(1, Ordering::SeqCst);
 
     if let Some(mut running) = session.server.lock().unwrap().take() {
@@ -2605,6 +2636,7 @@ fn serve(
                 auth.arm(&url);
 
                 let handle = window.app_handle().clone();
+                doctor::recovered(window.app_handle());
                 let window = window.clone();
                 let splash = splash.clone();
                 let _ = handle.run_on_main_thread(move || {
@@ -2737,8 +2769,16 @@ impl Splash {
     }
 
     /// Replace the spinner with an error the user can read and copy.
+    ///
+    /// No repair doctor: what lands here — a dsh that cannot be executed, an
+    /// address that will not parse, a window that will not navigate — is not
+    /// something a look at dsh's output and profile can fix, and the doctor
+    /// itself runs out of the very dsh the first of these is missing. A card
+    /// left over from an earlier failure is taken down.
     fn fail(&self, window: &WebviewWindow, title: &str, detail: &str) {
-        self.failed(window, title, detail, false, false, false);
+        self.show_error(window, title, detail, false, false, false);
+        doctor::clear(window.app_handle());
+        self.send(window, doctor::call(r#"{"active":false}"#));
     }
 
     /// The same, with the buttons the user can do something with from here.
@@ -2750,6 +2790,27 @@ impl Splash {
     /// [`plugins::rescuable`]. `fix` is the one that takes a wildcard host out
     /// of the profile, offered only on that failure; see [`wildcard`].
     fn failed(
+        &self,
+        window: &WebviewWindow,
+        title: &str,
+        detail: &str,
+        retry: bool,
+        rescue: bool,
+        fix: bool,
+    ) {
+        self.show_error(window, title, detail, retry, rescue, fix);
+        // Through the same queue as `dshError`, so a failure that lands before
+        // the page has loaded still gets its card. The environment checks run
+        // on a thread of their own and arrive the same way.
+        let splash = self.clone();
+        let target = window.clone();
+        doctor::record_failure(window.app_handle(), title, detail, rescue, fix, move |js| {
+            splash.send(&target, js)
+        });
+    }
+
+    /// The error itself, buttons and all, without the repair doctor.
+    fn show_error(
         &self,
         window: &WebviewWindow,
         title: &str,

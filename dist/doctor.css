@@ -1,0 +1,904 @@
+/* Failure-only repair card. Kept separate so the boot page stays small; it
+   draws with the boot page's own tokens, buttons and pixel motifs. */
+
+:root {
+  --doctor-warn: #b54708;
+  --doctor-warn-soft: rgba(181, 71, 8, 0.08);
+  --doctor-danger-soft: rgba(180, 35, 24, 0.07);
+  --doctor-ok: #067647;
+  --doctor-ok-soft: rgba(6, 118, 71, 0.08);
+  --doctor-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 28px rgba(16, 24, 40, 0.07);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --doctor-warn: #fdb022;
+    --doctor-warn-soft: rgba(253, 176, 34, 0.09);
+    --doctor-danger-soft: rgba(249, 112, 102, 0.1);
+    --doctor-ok: #47cd89;
+    --doctor-ok-soft: rgba(71, 205, 137, 0.1);
+    --doctor-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* The error page keeps the boot page's centring while it fits, and scrolls
+   once the card makes it taller than the window. The titlebar the app draws
+   over every page pins html and body to the window with `overflow: hidden
+   !important` (see controls.rs), so the body is made the scroller here with
+   a rule that outranks it, and `main` is centred with auto margins, which
+   give way instead of pushing the top out of reach when it does not fit. */
+html body.failed {
+  display: flex;
+  flex-direction: column;
+  height: 100% !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  padding-bottom: 36px;
+}
+body.failed main {
+  margin: auto;
+  padding-top: 20px;
+}
+/* With the card underneath, the detail gives up some height. */
+body.failed:has(#doctor:not([hidden])) #error-detail {
+  max-height: 26vh;
+}
+
+#doctor {
+  position: relative;
+  margin-top: 20px;
+  padding: 16px 18px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--doctor-shadow);
+  text-align: left;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#doctor [hidden],
+#doctor[hidden] {
+  display: none !important;
+}
+/* A hairline of accent along the top edge: the card is the way forward on a
+   page that is otherwise about what went wrong. */
+#doctor::before {
+  content: '';
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  opacity: 0.7;
+}
+
+/* ------------------------------------------------------------ header -- */
+
+.doctor-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+}
+/* A pixel cross on a tile, drawn like the boot page's whale and bubbles. */
+.doctor-spark {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 7px;
+  background: var(--glow);
+  box-shadow: inset 0 0 0 1px rgba(77, 107, 254, 0.18);
+}
+.doctor-spark i {
+  position: absolute;
+  background: var(--accent);
+}
+.doctor-spark i:nth-child(1) {
+  left: 11px;
+  top: 7px;
+  width: 4px;
+  height: 12px;
+}
+.doctor-spark i:nth-child(2) {
+  left: 7px;
+  top: 11px;
+  width: 12px;
+  height: 4px;
+}
+.doctor-spark i:nth-child(3) {
+  left: 11px;
+  top: 11px;
+  width: 4px;
+  height: 4px;
+  background: #fff;
+  opacity: 0.9;
+}
+#doctor h3 {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+/* The model picker: a quiet button and a menu drawn like the app's own cards,
+   rather than the platform's select, which ignores the theme. */
+.doctor-picker {
+  position: relative;
+  min-width: 0;
+}
+#doctor #doctor-model {
+  gap: 6px;
+  max-width: 240px;
+  height: 28px;
+  padding: 0 9px 0 11px;
+  border-radius: 999px;
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--muted);
+  transition: border-color 120ms ease, color 120ms ease;
+}
+#doctor #doctor-model:hover:not([disabled]),
+#doctor #doctor-model[aria-expanded='true'] {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+#doctor-model-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.doctor-chevron {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+[aria-expanded='true'] > .doctor-chevron {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+#doctor-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 10;
+  width: max-content;
+  min-width: 100%;
+  max-width: 320px;
+  max-height: 300px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  animation: doctor-pop 120ms ease-out;
+}
+@keyframes doctor-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+#doctor-menu.up {
+  animation-name: doctor-pop-up;
+}
+@keyframes doctor-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+#doctor-menu.up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.doctor-menu-group {
+  padding: 8px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.doctor-menu-rule {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+#doctor .doctor-menu-item {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+#doctor .doctor-menu-item:hover,
+#doctor .doctor-menu-item:focus {
+  background: var(--panel);
+  outline: none;
+}
+#doctor .doctor-menu-item.selected {
+  color: var(--accent);
+}
+#doctor .doctor-menu-item.selected::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  background: var(--accent);
+}
+#doctor .doctor-menu-item.action {
+  color: var(--accent);
+}
+.doctor-menu-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ----------------------------------------------------------- the key -- */
+
+#doctor-key {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: 10px;
+  background: var(--bg);
+}
+#doctor-key-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+}
+.doctor-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#doctor-key-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1 ui-monospace, Consolas, monospace;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+#doctor-key-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--glow);
+}
+#doctor-key-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+#doctor-intro {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* Only what needs attention, one line each. */
+#doctor-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.5;
+}
+#doctor-warnings li {
+  position: relative;
+  padding: 5px 10px 5px 24px;
+  border-radius: 6px;
+  background: var(--doctor-warn-soft);
+  color: var(--doctor-warn);
+  overflow-wrap: anywhere;
+}
+#doctor-warnings li::before {
+  content: '';
+  position: absolute;
+  left: 10px;
+  top: calc(5px + 0.75em - 3px);
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+}
+#doctor-warnings li.error {
+  background: var(--doctor-danger-soft);
+  color: var(--danger);
+}
+
+#doctor-start {
+  margin-top: 16px;
+  padding: 0 18px;
+}
+#doctor button[disabled] {
+  opacity: 0.55;
+  cursor: default;
+  filter: none;
+}
+#doctor-privacy {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* -------------------------------------------------------------- chat -- */
+
+/* No height of its own: the page scrolls, so there is one scrollbar, not a
+   box of conversation cut off inside a page that is cut off too. */
+#doctor-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.doctor-msg {
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+/* What was asked, as a bubble on the right; the answer reads full width. */
+.doctor-msg.user {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 6px 12px;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--glow);
+  font-size: 12.5px;
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+.doctor-msg.error {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--doctor-danger-soft);
+  font-size: 12.5px;
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+/* A divider with words in it: the conversation above was about an earlier
+   failure. */
+.doctor-msg.note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.doctor-msg.note::before,
+.doctor-msg.note::after {
+  content: '';
+  flex: 1;
+  min-width: 16px;
+  height: 1px;
+  background: var(--line);
+}
+@media (prefers-reduced-motion: reduce) {
+  #doctor-menu {
+    animation: none;
+  }
+}
+
+.doctor-rich code,
+.doctor-rich pre {
+  font: 12px/1.5 ui-monospace, Consolas, monospace;
+}
+.doctor-rich code {
+  padding: 0 4px;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+}
+.doctor-rich pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.doctor-rich strong {
+  font-weight: 600;
+}
+.doctor-rich .item {
+  display: flex;
+  gap: 6px;
+  padding-left: 2px;
+}
+.doctor-rich .item .text {
+  flex: 1;
+  min-width: 0;
+}
+.doctor-rich .bullet {
+  flex: none;
+  min-width: 1.1em;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.doctor-rich .gap {
+  height: 6px;
+}
+
+.doctor-steps {
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.doctor-steps summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.doctor-steps summary::-webkit-details-marker {
+  display: none;
+}
+/* The same chevron as the picker's, pointing right while folded. */
+.doctor-steps summary::before {
+  content: '';
+  width: 4px;
+  height: 4px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.doctor-steps[open] summary::before {
+  margin-top: -2px;
+  transform: rotate(45deg);
+}
+.doctor-steps summary:hover {
+  color: var(--fg);
+}
+.doctor-steps ol {
+  max-height: 150px;
+  margin: 6px 0 4px 4px;
+  padding: 2px 10px 2px 26px;
+  border-left: 2px solid var(--line);
+  overflow-y: auto;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.doctor-changes {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--doctor-ok-soft);
+  font-size: 12.5px;
+}
+/* A tick before the heading. */
+.doctor-changes strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--doctor-ok);
+}
+.doctor-changes strong::before {
+  content: '';
+  width: 8px;
+  height: 4px;
+  margin-top: -3px;
+  border-left: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+}
+.doctor-changes ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.doctor-changes li::marker {
+  color: var(--doctor-ok);
+}
+
+.doctor-repairs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* ---------------------------------------------------------- progress -- */
+
+#doctor-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+#doctor-doing {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+#doctor-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+/* The boot page's pixel wave, smaller. */
+.doctor-wave {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 12px;
+  flex: none;
+}
+.doctor-wave i {
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+  animation: doctor-wave 1.2s steps(1) infinite;
+}
+.doctor-wave i:nth-child(2) {
+  animation-delay: 0.12s;
+}
+.doctor-wave i:nth-child(3) {
+  animation-delay: 0.24s;
+}
+.doctor-wave i:nth-child(4) {
+  animation-delay: 0.36s;
+}
+@keyframes doctor-wave {
+  0% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  20% {
+    transform: translateY(-4px);
+    opacity: 0.7;
+  }
+  40% {
+    transform: translateY(-8px);
+    opacity: 1;
+  }
+  60% {
+    transform: translateY(-4px);
+    opacity: 0.7;
+  }
+  80% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .doctor-wave i {
+    animation-duration: 3.6s;
+  }
+}
+/* Same reason as the boot page's own spinner: nothing moves under a dialog. */
+html:has(.dsh-su-shown, .dsh-pp-shown, .dsh-ask-shown) .doctor-wave i {
+  animation-play-state: paused;
+}
+
+/* -------------------------------------------------------------- form -- */
+
+/* One box: the field with its send button inside, ringed while typing. */
+#doctor-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+#doctor-form:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--glow);
+}
+#doctor-input {
+  flex: 1;
+  min-height: 30px;
+  max-height: 120px;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: 13px/1.5 inherit;
+  resize: none;
+  field-sizing: content;
+  outline: none;
+}
+#doctor #doctor-send {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+#doctor #doctor-send:hover:not([disabled]) {
+  filter: brightness(1.08);
+}
+#doctor-input::placeholder {
+  color: var(--muted);
+}
+
+/* -------------------------------------------------------------- foot -- */
+
+.doctor-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+#doctor-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.doctor-links {
+  display: flex;
+  gap: 14px;
+  flex: none;
+  margin-left: auto;
+}
+#doctor button.link {
+  height: auto;
+  padding: 0;
+  transition: color 120ms ease;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+#doctor button.link:hover {
+  background: none;
+  color: var(--accent);
+}
+#doctor button.link.danger {
+  color: var(--danger);
+}
+#doctor #doctor-stop {
+  color: var(--accent);
+}
+
+/* ------------------------------------------------- the card's opening -- */
+
+/* Off the diagnosis screen the card is only its opening; the back button and
+   the error summary belong to the screen. */
+#doctor .doctor-back,
+body:not(.doctor-open) #doctor-failure {
+  display: none;
+}
+
+/* ------------------------------------------------- after a repair -- */
+
+.doctor-verify {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+/* ------------------------------------------------ the diagnosis screen -- */
+
+/* The conversation has the window to itself: the error page's parts step
+   aside, the page stops scrolling, and only the conversation between the
+   card's header and its input box does. Scoped to a failed page, so a
+   restart pressed from here shows its progress like any other. */
+html:has(body.failed.doctor-open) {
+  height: 100%;
+  overflow: hidden;
+}
+html body.failed.doctor-open {
+  height: 100vh !important;
+  overflow: hidden !important;
+  padding-bottom: 0;
+}
+body.failed.doctor-open .hero,
+body.failed.doctor-open .mark,
+body.failed.doctor-open #error > :not(#doctor) {
+  display: none !important;
+}
+body.failed.doctor-open main {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  height: 100%;
+  margin: 0 auto;
+  padding: 14px 24px 16px;
+}
+body.failed.doctor-open #error {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+body.failed.doctor-open #doctor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  animation: arrive 280ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+body.failed.doctor-open #doctor::before {
+  display: none;
+}
+body.failed.doctor-open #doctor > * {
+  flex: none;
+}
+body.failed.doctor-open .doctor-head {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+body.failed.doctor-open #doctor-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-right: -12px;
+  padding: 0 12px 14px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* Text scrolled under the header fades out rather than being cut off. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14px, #000 calc(100% - 10px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 14px, #000 calc(100% - 10px), transparent);
+}
+body.failed.doctor-open #doctor-chat {
+  padding-top: 0;
+  border-top: 0;
+}
+body.failed.doctor-open #doctor-start {
+  align-self: flex-start;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.failed.doctor-open #doctor {
+    animation: none;
+  }
+}
+
+/* The way back to the error page, where its own buttons are. */
+body.failed.doctor-open #doctor .doctor-back {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+}
+body.failed.doctor-open #doctor .doctor-back:hover {
+  color: var(--fg);
+}
+.doctor-back .doctor-chevron {
+  margin: 0 0 0 3px;
+  transform: rotate(135deg);
+}
+
+/* What failed, one line, opened on demand: the error page's detail without
+   the error page. */
+#doctor-failure {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12.5px;
+}
+#doctor-failure summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#doctor-failure summary::-webkit-details-marker {
+  display: none;
+}
+#doctor-failure-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--fg);
+}
+#doctor-failure-toggle {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+#doctor-failure summary:hover #doctor-failure-toggle {
+  color: var(--accent);
+}
+#doctor-failure[open] #doctor-failure-toggle {
+  visibility: hidden;
+}
+#doctor #doctor-failure-detail {
+  max-height: 30vh;
+  margin: 0;
+  padding: 0 12px 10px;
+  overflow: auto;
+  font: 12px/1.6 ui-monospace, Consolas, monospace;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* The error page's buttons, taken into the footer on the diagnosis screen,
+   smaller and all secondary: the primary button there is the answer's. */
+body.failed.doctor-open .doctor-foot {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+#doctor .doctor-foot .actions {
+  flex: none;
+  gap: 6px;
+  margin: 0;
+}
+#doctor .doctor-foot .actions button {
+  height: 28px;
+  padding: 0 11px;
+  border-color: var(--line);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--fg);
+}
+#doctor .doctor-foot .actions button:hover {
+  border-color: var(--accent);
+  filter: none;
+}

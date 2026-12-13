@@ -61,17 +61,7 @@
         overflow-y: auto;
         padding: 6px;
       }
-      .list::-webkit-scrollbar {
-        width: 8px;
-      }
-      .list::-webkit-scrollbar-thumb {
-        border: 2px solid transparent;
-        border-radius: 4px;
-        background: var(--line) padding-box;
-      }
-      .list::-webkit-scrollbar-thumb:hover {
-        background: var(--muted) padding-box;
-      }
+      /* Its scrollbar is the app-wide one; see src-tauri/src/scrollbars.rs. */
       .row {
         display: flex;
         align-items: center;

@@ -314,6 +314,7 @@ fn builder<'a>(
         .skip_taskbar(true)
         .visible(false)
         .theme(crate::theme::preference().window())
+        .initialization_script(crate::scrollbars::script())
 }
 
 /// Round the corners the way Windows 11 rounds its own menus. A frameless

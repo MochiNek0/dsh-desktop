@@ -93,6 +93,21 @@ pub fn apply(command: &mut Command) {
     let _ = command;
 }
 
+/// One variable as a child given [`apply`] sees it: the login shell's value,
+/// or else this process's own, which the child inherits underneath.
+pub fn var(name: &str) -> Option<String> {
+    #[cfg(unix)]
+    if let Some((_, value)) = vars()
+        .into_iter()
+        .flatten()
+        .find(|(key, _)| key == name)
+    {
+        return Some(value.to_string_lossy().into_owned());
+    }
+
+    std::env::var(name).ok()
+}
+
 /// The PATH the user's terminal has: the login shell's, or this process's own
 /// when there is none.
 pub fn path() -> std::ffi::OsString {
