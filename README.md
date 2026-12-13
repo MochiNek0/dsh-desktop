@@ -37,10 +37,11 @@ DeepSeek Harness (`dsh web`) 的轻量桌面客户端，支持用手机远程连
 - **快速提问与快捷键**：随时按快捷键（默认 `Ctrl+Alt+Space`，macOS 为 `Ctrl+Option+Q`）唤出极简提问框，无需呼出主窗口即可指定工作区、挑选已有会话或切换模型派发任务；全局快捷键切换窗口显隐（默认 `Ctrl+Alt+D` / `Ctrl+Option+D`）；支持快捷键将剪贴板文本快速填入当前会话。快捷键均可在设置卡片中自定义录制。
 - **状态感知与最近工作区**：托盘与任务栏图标通过角标感知运行状态（蓝色忙碌、橙色等待响应）；托盘菜单实时列出正在运行与等待响应的会话，点击直达；托盘菜单和 Windows 任务栏跳转列表（Jump List）常驻最近工作区。
 - **文件夹直达**：终端执行 `dsh-desktop <路径>`、在系统文件管理器中右键「用 dsh 打开」文件夹（Windows / macOS / Linux），或通过 `dsh-desktop://open?path=` 协议链接唤起，均可直接进入对应工作区。
-- **轻量与跨平台**：Tauri v2 + 系统 WebView，不打包浏览器内核。安装包 Windows 2.5 MB，macOS 6.3 MB，Debian 4.1 MB。Windows / macOS / Linux 同一套体验。
+- **轻量与跨平台**：Tauri v2 + 系统 WebView，不打包浏览器内核。安装包 Windows 2.6 MB，macOS 6.7 MB，Debian 4.4 MB。Windows / macOS / Linux 同一套体验。
 - **开箱即用**：自动检测 Node、按需安装 `dsh`、自动选用空闲回环端口，与终端里手动运行的实例互不干扰；全程无需管理员权限。
 - **一切皆插件**：桌面端不改 dsh 一行源码。桌面增强能力（如系统通知、状态同步）均以随包插件形式供给，卸掉即回到纯净 dsh；内置可视化插件面板并首推 [DSH Market](https://dshmarket.com) 插件市场，支持通过系统文件选择器选取安装本地插件。
 - **安全模式（坏了能救回来）**：插件在 `dsh web` 绑定端口之前加载，一个会崩的插件会让应用停在加载页，而卸插件的面板恰好在打不开的界面后面。此时加载页会给出「不加载插件启动」：把你装的插件全部摘出层列表（dsh 自带的不动）启动一次，并直接打开面板让你卸掉出问题的那个，之后用菜单里的「重新加载插件」原样装回。
+- **AI 修复（Beta）**：dsh 启动失败时，报错页会多一张卡片，用你在 dsh 里配置的模型查明原因，你同意后它才动手修。发出去的只有脱敏后的报错、插件列表和配置片段，不含 API Key；每次改动前先备份，可一键撤销；改完由你点「重启 dsh」验证。
 - **原生集成**：主题与界面语言跟随 dsh 自身设置，切换无需重启；支持托盘常驻、开机自启；自动记忆窗口上次位置与尺寸，启动不闪烁；跑任务时阻止系统休眠（可在设置中随时开关）；回合结束或等待确认时发送系统通知，点击回到对应会话，允许/拒绝类选择可直接在通知上作答。
 
 ## 安装
@@ -49,9 +50,9 @@ DeepSeek Harness (`dsh web`) 的轻量桌面客户端，支持用手机远程连
 
 | 系统 | 格式 | 体积 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `.exe`（NSIS） | 2.5 MB | 需 WebView2，缺失时自动引导安装（已验证） |
-| **macOS** | `.dmg` | 6.3 MB | 通用二进制，支持 Apple Silicon 与 Intel（已验证） |
-| **Linux** | `.deb` / `.AppImage` | 4.1 MB / 79 MB | `.AppImage` 自带 WebKit 故体积较大，但自更新支持最完整（Debian 系已验证） |
+| **Windows** | `.exe`（NSIS） | 2.6 MB | 需 WebView2，缺失时自动引导安装（已验证） |
+| **macOS** | `.dmg` | 6.7 MB | 通用二进制，支持 Apple Silicon 与 Intel（已验证） |
+| **Linux** | `.deb` / `.AppImage` | 4.4 MB / 79 MB | `.AppImage` 自带 WebKit 故体积较大，但自更新支持最完整（Debian 系已验证） |
 
 ## 注意事项
 
@@ -60,6 +61,7 @@ DeepSeek Harness (`dsh web`) 的轻量桌面客户端，支持用手机远程连
 - **自动更新**：启动时静默检查，有更新才提示，下载前先征求同意。更新包带 minisign 签名，校验不过不会安装。
 - **校验安装包**：每个 Release 都附带 `SHA256SUMS.txt`，手动下载的安装包可以拿它核对。只从 [Releases](https://github.com/MochiNek0/dsh-desktop/releases) 或官网下载；npm 上的同名包 `dsh-desktop` 与本项目无关。
 - **安全**：手机连接的安全模型与漏洞报告方式见 [SECURITY.md](SECURITY.md)，安全问题请勿发公开 Issue。
+- **隐私**：应用没有账号、统计和遥测，哪些数据会离开你的电脑（包括 AI 修复发给模型的内容）见 [PRIVACY.md](PRIVACY.md)。
 - **macOS 首次运行被拦截**：在访达中右键点按应用选择「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/dsh-desktop.app`。
 - **安装 `github:` 形式的插件**：pnpm 默认拦截 git 来源的构建脚本，如报错请按面板提示在 `$DSH_HOME/profiles/web/pnpm-workspace.yaml` 的 `allowBuilds` 中放行。
 

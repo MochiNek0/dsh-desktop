@@ -36,10 +36,11 @@ Starts the local `dsh web` in the background on launch and embeds it in a native
 - **Quick ask & global shortcuts**: Press a global shortcut (default `Ctrl+Alt+Space`, macOS `Ctrl+Option+Q`) to bring up a minimalist prompt box without opening the main window — pick a workspace, an existing session, or a model to send prompts in the background. Toggle the main window with `Ctrl+Alt+D` (`Ctrl+Option+D` on macOS), or send clipboard text straight into the active session draft. All shortcuts are customizable in the settings card.
 - **Status awareness & recent workspaces**: Tray and taskbar icons show runtime status at a glance (blue dot while running, orange badge when waiting for you); the tray menu lists active and waiting sessions for one-click jump; recent workspaces stay pinned in both the tray menu and the Windows taskbar jump list.
 - **Open any folder directly**: Pass a folder via `dsh-desktop <path>`, right-click a folder in the file manager ("Open in dsh" on Windows, macOS and Linux), or trigger via `dsh-desktop://open?path=` URL scheme to jump straight into that workspace.
-- **Light & cross-platform**: Tauri v2 on the system WebView, with no bundled browser engine. Installers are 2.5 MB on Windows, 6.3 MB on macOS, 4.1 MB on Debian, with a unified experience across Windows, macOS, and Linux.
+- **Light & cross-platform**: Tauri v2 on the system WebView, with no bundled browser engine. Installers are 2.6 MB on Windows, 6.7 MB on macOS, 4.4 MB on Debian, with a unified experience across Windows, macOS, and Linux.
 - **Works out of the box**: detects Node, installs `dsh` where needed, and picks a free loopback port so it never collides with an instance you started by hand. No administrator rights at any point.
 - **Everything is a plugin**: Not a single line of dsh source code is modified. Desktop enhancements (like system notifications and status signals) are provided as bundled plugins — remove them and dsh returns to a completely pristine state. Features a built-in visual plugin panel highlighting the [DSH Market](https://dshmarket.com) marketplace, with support for installing local plugins via the system file picker.
 - **Safe Mode (recover from broken plugins)**: Plugins load before `dsh web` binds its port, so a crashing plugin leaves the app stuck on the loading page — with the removal panel trapped behind the window that won't open. The loading page provides **Start without plugins**: all user plugins are temporarily unmounted from the layer stack (dsh's built-in layers remain untouched) for a clean launch, opening the panel directly so you can uninstall the culprit, then restore the rest via **Load plugins again** in the menu.
+- **AI repair (Beta)**: when dsh fails to start, the error page offers a card that uses the model you configured in dsh to find the cause, and fixes it only once you agree. It sends just the redacted error, the plugin list and config excerpts, never your API keys; every change is backed up first and can be undone in one click, and you check the fix by pressing **Restart dsh**.
 - **Native integration**: theme and interface language follow dsh's own settings and switch without a restart; tray-resident with optional start at login; remembers window placement on relaunch without visual glitching; keeps the machine awake while a task is running (toggleable in settings); a system notification when a turn ends or dsh needs you, which returns to that session on click and takes allow/refuse style answers on the notification itself.
 
 ## Installation
@@ -48,9 +49,9 @@ Download the package for your system from the **[website](https://dsh-desktop.cc
 
 | OS | Format | Size | Details |
 | :--- | :--- | :--- | :--- |
-| **Windows** | `.exe` (NSIS) | 2.5 MB | Needs WebView2; downloaded automatically if missing (verified) |
-| **macOS** | `.dmg` | 6.3 MB | Universal binary for Apple Silicon and Intel (verified) |
-| **Linux** | `.deb` / `.AppImage` | 4.1 MB / 79 MB | `.AppImage` carries its own WebKit, hence the size, but has the most complete self-updater support (verified on Debian) |
+| **Windows** | `.exe` (NSIS) | 2.6 MB | Needs WebView2; downloaded automatically if missing (verified) |
+| **macOS** | `.dmg` | 6.7 MB | Universal binary for Apple Silicon and Intel (verified) |
+| **Linux** | `.deb` / `.AppImage` | 4.4 MB / 79 MB | `.AppImage` carries its own WebKit, hence the size, but has the most complete self-updater support (verified on Debian) |
 
 ## Notes
 
@@ -59,6 +60,7 @@ Download the package for your system from the **[website](https://dsh-desktop.cc
 - **Auto update**: checked silently on launch, raised only when there is one, downloaded only with your consent. Update bundles are minisign-signed and refused if the signature does not verify.
 - **Verifying a download**: every release ships a `SHA256SUMS.txt` to check a hand-downloaded installer against. Download only from [Releases](https://github.com/MochiNek0/dsh-desktop/releases) or the website; the npm package named `dsh-desktop` is not this project.
 - **Security**: see [SECURITY.md](SECURITY.md) for the phone-connection security model and how to report a vulnerability privately. Please do not file security issues in public.
+- **Privacy**: no accounts, analytics or telemetry. What leaves your computer, including what AI repair sends to the model, is listed in [PRIVACY.md](PRIVACY.md).
 - **Blocked by Gatekeeper on macOS**: right-click the app in Finder and choose "Open", or run `xattr -dr com.apple.quarantine /Applications/dsh-desktop.app`.
 - **Installing `github:` plugins**: pnpm blocks build scripts from git sources by default. If it fails, allow the package under `allowBuilds` in `$DSH_HOME/profiles/web/pnpm-workspace.yaml` as the panel describes.
 
