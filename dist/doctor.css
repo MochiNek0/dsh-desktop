@@ -122,6 +122,21 @@ body.failed:has(#doctor:not([hidden])) #error-detail {
   font-weight: 600;
   color: var(--fg);
 }
+/* Beside the title: the feature is still in beta. */
+.doctor-beta {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--glow);
+  box-shadow: inset 0 0 0 1px rgba(77, 107, 254, 0.22);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 16px;
+  vertical-align: 1px;
+}
 /* The model picker: a quiet button and a menu drawn like the app's own cards,
    rather than the platform's select, which ignores the theme. */
 .doctor-picker {

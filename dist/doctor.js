@@ -57,6 +57,10 @@
   var pageActions = document.querySelector('#error .actions');
 
   id('doctor-title').textContent = t('AI 修复', 'AI repair');
+  // Still finding its feet: say so beside the title.
+  var beta = el('span', 'doctor-beta', 'Beta');
+  beta.title = t('测试中的功能，结果仅供参考', 'An early feature: check what it suggests');
+  id('doctor-title').appendChild(beta);
   id('doctor-intro').textContent = t(
     '用你在 dsh 里配置的 AI 查明原因；确认后，它可以直接帮你修好。',
     'The AI you configured in dsh finds the cause and, once you agree, fixes it.'
