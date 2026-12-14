@@ -43,6 +43,17 @@
 //! with an error on it. It comes off again the moment there is nothing left to
 //! try — a fetch that failed, or a page load with no exchange armed — because
 //! from there dsh's own message is the best thing on the screen.
+//!
+//! ## Two shapes of refusal
+//!
+//! Up to dsh 0.2 the refusal is that one line of `text/plain`. From 0.3 the
+//! remote-connection plugin answers the same 401 with a sign-in page ("connect
+//! to this Host": paste a token, or pair the device) served as `text/html` —
+//! the same type as the index, so the type alone no longer tells the two apart.
+//! For an HTML page the recovery asks the server instead: a `HEAD` of the page
+//! the window is on, which is 401 for the sign-in page and not for the index.
+//! The shield recognises the sign-in page by its markup, since at document start
+//! there is no status to read.
 
 use std::sync::{Arc, Mutex};
 
@@ -104,9 +115,6 @@ impl Retry {
 pub fn shield() -> String {
     format!(
         r#"(function () {{
-  // dsh's index, or this app's loading page. Neither is covered.
-  if (document.contentType === 'text/html') return;
-
   var style = document.createElement('style');
   style.textContent =
     ':root{{background:' +
@@ -122,14 +130,36 @@ pub fn shield() -> String {
     document.documentElement.appendChild(style);
     return true;
   }}
-  if (!cover()) document.addEventListener('readystatechange', cover, true);
 
   // What `recover` calls once there is nothing left to try. dsh's own message
-  // is what the page says, and the user should be able to read it.
-  {uncover} = function () {{
-    document.removeEventListener('readystatechange', cover, true);
-    if (style.parentNode) style.parentNode.removeChild(style);
-  }};
+  // is what the page says, and the user should be able to read it. Defined only
+  // on a document that is covered.
+  function armUncover() {{
+    {uncover} = function () {{
+      document.removeEventListener('readystatechange', cover, true);
+      if (style.parentNode) style.parentNode.removeChild(style);
+    }};
+  }}
+
+  // dsh 0.2's refusal: one line of text/plain.
+  if (document.contentType !== 'text/html') {{
+    armUncover();
+    if (!cover()) document.addEventListener('readystatechange', cover, true);
+    return;
+  }}
+
+  // dsh's index, this app's loading page, or — from dsh 0.3 — its sign-in page,
+  // which is html too. Only the last is covered, recognised by its markup as
+  // the parser builds it: a mutation callback runs before the next paint.
+  var SIGN_IN = '#auth-card, #token-form, dsh-device-pairing';
+  var watch = new MutationObserver(function () {{
+    if (!document.querySelector(SIGN_IN)) return;
+    watch.disconnect();
+    armUncover();
+    cover();
+  }});
+  watch.observe(document, {{ childList: true, subtree: true }});
+  document.addEventListener('DOMContentLoaded', function () {{ watch.disconnect(); }}, {{ once: true }});
 }})();"#,
         dark = crate::theme::dark_css(),
         light = crate::theme::light_css(),
@@ -153,20 +183,27 @@ fn script(url: Option<&str>) -> String {
     let url = serde_json::to_string(url).expect("a string is always serializable");
     format!(
         r#"(function () {{
-  // dsh's own index, which is what an exchange that went through looks like.
-  // The cover comes off it rather than being left on: a shield that read the
-  // type differently at document start than this reads it here would otherwise
-  // leave a window with nothing in it at all.
-  if (document.contentType === 'text/html') {{ if ({uncover}) {uncover}(); return; }}
+  // Nothing left to try, or nothing to: dsh's own page says what happened, so
+  // the cover comes off it.
+  function uncover() {{ if ({uncover}) {uncover}(); }}
 
   // Same-origin, so the cookie the 303 carries is stored the way any other
   // first-party cookie is. Where the redirect it follows ends up does not
   // matter — the jar is what this is for.
-  fetch({url}, {{ credentials: 'same-origin', cache: 'no-store' }})
-    .then(function () {{ location.replace('/'); }})
-    // Nothing left to try. The page dsh served says what happened, so the
-    // cover comes off it.
-    .catch(function () {{ if ({uncover}) {uncover}(); }});
+  function exchange() {{
+    fetch({url}, {{ credentials: 'same-origin', cache: 'no-store' }})
+      .then(function () {{ location.replace('/'); }})
+      .catch(uncover);
+  }}
+
+  // dsh 0.2's refusal is text/plain, and nothing else dsh serves here is.
+  if (document.contentType !== 'text/html') {{ exchange(); return; }}
+
+  // From dsh 0.3 the refusal is an html sign-in page, the same type as the
+  // index. The status is what tells them apart: 401 for the sign-in page.
+  fetch(location.href, {{ method: 'HEAD', credentials: 'same-origin', cache: 'no-store' }})
+    .then(function (response) {{ if (response.status === 401) exchange(); else uncover(); }})
+    .catch(uncover);
 }})();"#,
         url = url,
         uncover = UNCOVER,
@@ -200,17 +237,30 @@ mod tests {
         );
     }
 
-    /// dsh's index is `text/html`, and a window already showing it is a window
-    /// with nothing to recover — and, since nothing covered it, nothing the
-    /// uncover has to do either.
+    /// dsh 0.3 refuses with an html sign-in page, so an html page is not taken
+    /// for the index on its type alone: the recovery asks for its status, and
+    /// only a 401 is exchanged.
     #[test]
-    fn html_is_left_alone() {
+    fn html_is_told_apart_by_its_status() {
         let armed = script(Some("http://127.0.0.1:3080/"));
         assert!(
-            armed.contains(&format!("=== 'text/html') {{ if ({UNCOVER}) {UNCOVER}(); return; }}")),
-            "an html page is uncovered and left: {armed}"
+            armed.contains("method: 'HEAD'")
+                && armed.contains("response.status === 401) exchange()"),
+            "an html page is exchanged only on a 401: {armed}"
         );
-        assert!(shield().contains("=== 'text/html') return"));
+        assert!(
+            armed.contains("!== 'text/html') { exchange(); return; }"),
+            "dsh 0.2's text/plain refusal is exchanged straight away: {armed}"
+        );
+    }
+
+    /// The shield covers dsh 0.2's text/plain refusal at once, and dsh 0.3's
+    /// sign-in page by its markup — and never the index or the loading page.
+    #[test]
+    fn the_shield_knows_both_refusals() {
+        let shield = shield();
+        assert!(shield.contains("!== 'text/html') {"));
+        assert!(shield.contains("#auth-card, #token-form, dsh-device-pairing"));
     }
 
     /// A page load with nothing armed is the end of the road for whatever the
