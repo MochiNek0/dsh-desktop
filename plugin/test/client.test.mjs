@@ -787,6 +787,32 @@ const asked = (options) => [{ id: 'q1', question: 'Which?', options }];
   console.log('ok  reports the model catalog and selects a model chosen in the quick-ask box');
 }
 
+// --- dsh 0.3: the catalog is on `remote.models`, not on the session face ---
+{
+  const { exports, sent } = load({ host: true });
+  const catalog = {
+    default: { provider: 'ds', model: 'pro' },
+    groups: [{ id: 'ds', name: 'DeepSeek', models: [{ id: 'pro', name: 'Pro' }] }],
+  };
+  const s = services();
+  // No `modelCatalog` on the session face: calling it would throw.
+  s.ctx.remote = {
+    session: {},
+    models: { catalog: () => Promise.resolve({ ok: true, value: catalog }) },
+    $on: () => () => {},
+  };
+  s.ctx['remote.session'] = s.ctx.remote.session;
+  s.ctx['remote.models'] = s.ctx.remote.models;
+  exports.apply(s.ctx);
+  await drain();
+
+  const models = sent.filter((url) => query(url).event === 'models');
+  assert.equal(models.length, 1, 'the catalog arrives through remote.models');
+  assert.deepEqual(queryAll(models[0], 'mid'), ['pro']);
+  assert.equal(query(models[0]).dmod, 'pro');
+  console.log('ok  reads the model catalog from remote.models on dsh 0.3');
+}
+
 // --- text into a composer, after what is already there ---
 {
   const { exports, window } = load({ host: true });

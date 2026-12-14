@@ -283,6 +283,9 @@ window.__ModuleLoader__.load({
       var folders = null;
       var composer = null;
       var remote = null;
+      // dsh 0.3's own face for the model catalog; null on dsh 0.2, which
+      // serves it from `remote.session`. See `watchModels`.
+      var models = null;
       // Read the model catalog again; see `watchModels`.
       var reloadModels = null;
       // Each listed session's model, read on the side; see `selections`.
@@ -544,7 +547,7 @@ window.__ModuleLoader__.load({
       ctx.inject(['remote', 'remote.session'], (scope) => {
         scope.effect(() => {
           remote = scope.remote;
-          var watching = watchModels(scope.remote);
+          var watching = watchModels(scope.remote, () => models);
           reloadModels = watching.reload;
           // The sessions already listed went without their models.
           picked.changed();
@@ -554,6 +557,18 @@ window.__ModuleLoader__.load({
             watching.stop();
           };
         }, 'dsh-desktop-signal: models to the desktop shell');
+      });
+
+      // dsh 0.3 moved the catalog off the session face onto `remote.models`,
+      // which its own model menu injects. On dsh 0.2 there is no such service,
+      // and this scope never runs. Whichever of the two scopes comes up second
+      // is the one whose read lands.
+      ctx.inject(['remote', 'remote.models'], (scope) => {
+        scope.effect(() => {
+          models = scope.remote.models;
+          if (reloadModels) reloadModels();
+          return () => { models = null; };
+        }, 'dsh-desktop-signal: model catalog (dsh 0.3)');
       });
     }
 
@@ -659,11 +674,19 @@ window.__ModuleLoader__.load({
      * @returns {{ stop: () => void, reload: () => void }} The listeners' end,
      *   and a read on demand.
      */
-    function watchModels(remote) {
+    function watchModels(remote, modelsOf) {
       var last = null;
       var stopped = false;
+      // dsh 0.3's `remote.models.catalog`, or dsh 0.2's
+      // `remote.session.modelCatalog`: the same answer under two names. Called
+      // inside the promise so a face without the method is a failed read, not
+      // a throw out of the effect that set this up.
+      var catalog = () => {
+        var models = modelsOf();
+        return models ? models.catalog() : remote.session.modelCatalog();
+      };
       var load = () => {
-        remote.session.modelCatalog().then((response) => {
+        new Promise((resolve) => resolve(catalog())).then((response) => {
           if (stopped || !response || !response.ok) return;
           var rows = [];
           response.value.groups.forEach((group) => {
