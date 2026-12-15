@@ -1999,6 +1999,11 @@ fn attempt(
                 // clears is on that request. See [`cookies::purge`].
                 cookies::purge(window, &url);
                 session.auth.arm(&url);
+                // WebKitGTK will not keep dsh's cookie on its own. See [`auth`].
+                let url = match cfg!(target_os = "linux") {
+                    true => auth::preload(window, &url).unwrap_or(url),
+                    false => url,
+                };
 
                 let window = window.clone();
                 let _ = app.run_on_main_thread(move || {
@@ -2748,6 +2753,11 @@ fn serve(
                 // clears is on that request. See [`cookies::purge`].
                 cookies::purge(window, &url);
                 auth.arm(&url);
+                // WebKitGTK will not keep dsh's cookie on its own. See [`auth`].
+                let url = match cfg!(target_os = "linux") {
+                    true => auth::preload(window, &url).unwrap_or(url),
+                    false => url,
+                };
 
                 let handle = window.app_handle().clone();
                 doctor::recovered(window.app_handle());

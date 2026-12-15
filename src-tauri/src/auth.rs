@@ -54,10 +54,130 @@
 //! the window is on, which is 401 for the sign-in page and not for the index.
 //! The shield recognises the sign-in page by its markup, since at document start
 //! there is no status to read.
+//!
+//! ## Linux: the exchange is done before the window gets there
+//!
+//! On WebKitGTK the in-page recovery above was not enough on its own: with dsh
+//! 0.3 the window still stayed on the sign-in page. So on Linux [`preload`] does
+//! the exchange itself, from this process, the way the phone gateway already
+//! does (see `remote::upstream`), and puts the cookie it gets into the window's
+//! jar with `SameSite=None` — no rule about which request is cross-site can
+//! withhold it then. The window is sent to dsh's bare `/`, so the token never
+//! reaches a navigation and no 303 can overwrite the cookie with a `Strict` one.
+//! The recovery stays armed behind it in case this fails.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use tauri::webview::cookie::{Cookie, SameSite};
 use tauri::{Url, WebviewWindow};
+
+/// How long the exchange may take before the window is sent on without it.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Exchange `url`'s token for dsh's cookie from this process and put the cookie
+/// in the window's jar. Returns the address to send the window to instead of
+/// `url` — the same page without the token — or `None` when anything went wrong
+/// and `url` should be used as before. Linux only; see the module docs.
+///
+/// Must not run on the main thread, for the reason [`crate::cookies::purge`]
+/// gives: `set_cookie` blocks on the event loop.
+pub fn preload(window: &WebviewWindow, url: &Url) -> Option<Url> {
+    let cookies = match exchange(url) {
+        Ok(cookies) => cookies,
+        Err(why) => {
+            eprintln!("dsh-desktop: could not sign in to dsh ahead of the window: {why}");
+            return None;
+        }
+    };
+    let host = url.host_str()?;
+    for raw in &cookies {
+        let Some(cookie) = to_jar(raw, host) else {
+            continue;
+        };
+        if let Err(error) = window.set_cookie(cookie) {
+            eprintln!("dsh-desktop: could not store dsh's login cookie: {error}");
+            return None;
+        }
+    }
+    eprintln!("dsh-desktop: signed in to dsh ahead of the window ({} cookie(s))", cookies.len());
+
+    let mut clean = url.clone();
+    clean.set_query(None);
+    Some(clean)
+}
+
+/// `GET` the token URL and return the `Set-Cookie` values of its 303.
+fn exchange(url: &Url) -> Result<Vec<String>, String> {
+    if url.scheme() != "http" {
+        return Err(format!("{} is not plain http", url.scheme()));
+    }
+    let host = url.host_str().ok_or("no host")?;
+    let port = url.port_or_known_default().ok_or("no port")?;
+    let authority = format!("{host}:{port}");
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+
+    let address = std::net::ToSocketAddrs::to_socket_addrs(&authority)
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("no address")?;
+    let mut stream =
+        TcpStream::connect_timeout(&address, EXCHANGE_TIMEOUT).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(EXCHANGE_TIMEOUT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(EXCHANGE_TIMEOUT)).map_err(|e| e.to_string())?;
+    write!(
+        stream,
+        "GET {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+
+    // The headers are all that is wanted; the 303 has no body worth reading.
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let read = stream.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 || head.len() > 64 * 1024 {
+            break;
+        }
+        head.extend_from_slice(&buffer[..read]);
+    }
+    set_cookies(&String::from_utf8_lossy(&head))
+}
+
+/// The `Set-Cookie` values of a redirect's header block.
+fn set_cookies(head: &str) -> Result<Vec<String>, String> {
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    if !status.split(' ').nth(1).is_some_and(|code| code.starts_with('3')) {
+        return Err(format!("dsh answered the token with \"{status}\""));
+    }
+    let cookies: Vec<String> = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, value)| value.trim().to_string())
+        .collect();
+    if cookies.is_empty() {
+        return Err(format!("dsh answered the token with \"{status}\" and no cookie"));
+    }
+    Ok(cookies)
+}
+
+/// A `Set-Cookie` value as the cookie to put in the jar: host-only on dsh's
+/// host, and sent with every request there whatever started it.
+fn to_jar(raw: &str, host: &str) -> Option<Cookie<'static>> {
+    let mut cookie = Cookie::parse(raw.to_string()).ok()?;
+    cookie.set_domain(host.to_string());
+    cookie.set_path("/");
+    cookie.set_same_site(SameSite::None);
+    cookie.set_secure(false);
+    Some(cookie)
+}
 
 /// The global [`shield`] leaves behind for [`Retry::recover`] to call, and the
 /// only thing the two have to agree about. Defined on dsh's refusal and nowhere
@@ -227,7 +347,31 @@ fn script(url: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{script, shield, Retry, UNCOVER};
+    use super::{script, set_cookies, shield, to_jar, Retry, UNCOVER};
+
+    /// What dsh 0.3 actually sends for the token, as curl saw it.
+    #[test]
+    fn the_303_gives_up_its_cookie() {
+        let head = "HTTP/1.1 303 See Other\r\nlocation: ./\r\nset-cookie: dsh-auth--OMf=v1.abc.def; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict\r\nConnection: keep-alive\r\n\r\n";
+        let cookies = set_cookies(head).unwrap();
+        assert_eq!(cookies.len(), 1);
+
+        let cookie = to_jar(&cookies[0], "127.0.0.1").unwrap();
+        assert_eq!(cookie.name(), "dsh-auth--OMf");
+        assert_eq!(cookie.value(), "v1.abc.def");
+        assert_eq!(cookie.domain(), Some("127.0.0.1"));
+        assert_eq!(cookie.path(), Some("/"));
+        assert_eq!(cookie.same_site(), Some(tauri::webview::cookie::SameSite::None));
+        assert_eq!(cookie.http_only(), Some(true));
+    }
+
+    /// A token dsh will not take is the sign-in page, not a redirect.
+    #[test]
+    fn a_refusal_is_not_a_cookie() {
+        assert!(set_cookies("HTTP/1.1 401 Unauthorized\r\ncontent-type: text/html\r\n\r\n").is_err());
+        assert!(set_cookies("HTTP/1.1 303 See Other\r\nlocation: ./\r\n\r\n").is_err());
+        assert!(set_cookies("").is_err());
+    }
 
     /// The arm is one navigation's, and the page load that follows it takes it
     /// whether or not the script it builds does anything.
