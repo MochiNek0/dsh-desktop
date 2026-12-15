@@ -66,21 +66,36 @@ const UNCOVER: &str = "window.__DSH_AUTH_SHIELD__";
 
 /// The URL to redo the exchange with, armed for one navigation.
 ///
-/// The arm is spent by the next page load whether or not it needed it, so the
-/// recovery runs at most once per navigation this app makes. A window still on
-/// the 401 after that is looking at a token dsh will not take, or a cookie jar
-/// that keeps nothing — neither of which a page that replaces itself forever
-/// would fix, and both of which its own message describes better than a blank
-/// window would.
+/// The arm is spent by the next page load on dsh's origin whether or not it
+/// needed it, so the recovery runs at most once per navigation this app makes.
+/// A window still on the 401 after that is looking at a token dsh will not take,
+/// or a cookie jar that keeps nothing — neither of which a page that replaces
+/// itself forever would fix, and both of which its own message describes better
+/// than a blank window would.
+///
+/// Only a load on dsh's origin spends it. dsh can start before the window and
+/// print its URL before the bundled loading page has finished loading, and that
+/// page's own load would otherwise take the arm and leave dsh's sign-in page
+/// with nothing to recover with.
 #[derive(Clone, Default)]
-pub struct Retry(Arc<Mutex<Option<String>>>);
+pub struct Retry(Arc<Mutex<Option<Url>>>);
 
 impl Retry {
     /// Remember the URL a navigation about to be made may have to make again.
     /// Called before the navigation, since the page load that answers for it is
     /// what spends it.
     pub fn arm(&self, url: &Url) {
-        *self.0.lock().unwrap() = Some(url.to_string());
+        *self.0.lock().unwrap() = Some(url.clone());
+    }
+
+    /// The armed URL, if `loaded` is on its origin; it is spent by taking it.
+    /// A load anywhere else leaves it where it is.
+    fn take_for(&self, loaded: &Url) -> Option<String> {
+        let mut armed = self.0.lock().unwrap();
+        if armed.as_ref()?.origin() != loaded.origin() {
+            return None;
+        }
+        armed.take().map(String::from)
     }
 
     /// Redo the exchange, if what the window ended up showing is not dsh.
@@ -94,8 +109,8 @@ impl Retry {
     /// load is a page nothing is going to replace, and [`shield`] has to be
     /// told so before the user is left looking at a document with its text
     /// hidden.
-    pub fn recover(&self, window: &WebviewWindow) {
-        let armed = self.0.lock().unwrap().take();
+    pub fn recover(&self, window: &WebviewWindow, loaded: &Url) {
+        let armed = self.take_for(loaded);
         let _ = window.eval(script(armed.as_deref()));
     }
 }
@@ -223,6 +238,28 @@ mod tests {
 
         assert!(retry.0.lock().unwrap().take().is_some());
         assert!(retry.0.lock().unwrap().take().is_none(), "the arm is spent");
+    }
+
+    /// dsh can print its URL before the loading page has finished loading. That
+    /// load is not dsh's, and must leave the arm for the one that is.
+    #[test]
+    fn only_dsh_spends_the_arm() {
+        let retry = Retry::default();
+        let url: tauri::Url = "http://127.0.0.1:3080/?token=ab_cd".parse().unwrap();
+        retry.arm(&url);
+
+        for elsewhere in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "http://127.0.0.1:3081/",
+        ] {
+            assert!(retry.take_for(&elsewhere.parse().unwrap()).is_none(), "{elsewhere}");
+        }
+        assert_eq!(
+            retry.take_for(&"http://127.0.0.1:3080/".parse().unwrap()).as_deref(),
+            Some(url.as_str())
+        );
+        assert!(retry.take_for(&"http://127.0.0.1:3080/".parse().unwrap()).is_none(), "spent");
     }
 
     /// The URL is the one thing in the script that is not a literal, and it

@@ -496,7 +496,7 @@ fn build_window(
                 shortcut::sync(webview.app_handle());
                 // Last, and only where the page that just loaded is dsh
                 // refusing to serve one: it replaces the page.
-                auth.recover(&webview);
+                auth.recover(&webview, payload.url());
             }
         })
         .on_navigation(move |url| {
