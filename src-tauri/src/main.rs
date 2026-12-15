@@ -1999,8 +1999,8 @@ fn attempt(
                 // clears is on that request. See [`cookies::purge`].
                 cookies::purge(window, &url);
                 session.auth.arm(&url);
-                // WebKitGTK will not keep dsh's cookie on its own. See [`auth`].
-                let url = match cfg!(target_os = "linux") {
+                // WebKit will not send dsh's cookie on its own. See [`auth`].
+                let url = match cfg!(any(target_os = "linux", target_os = "macos")) {
                     true => auth::preload(window, &url).unwrap_or(url),
                     false => url,
                 };
@@ -2753,8 +2753,8 @@ fn serve(
                 // clears is on that request. See [`cookies::purge`].
                 cookies::purge(window, &url);
                 auth.arm(&url);
-                // WebKitGTK will not keep dsh's cookie on its own. See [`auth`].
-                let url = match cfg!(target_os = "linux") {
+                // WebKit will not send dsh's cookie on its own. See [`auth`].
+                let url = match cfg!(any(target_os = "linux", target_os = "macos")) {
                     true => auth::preload(window, &url).unwrap_or(url),
                     false => url,
                 };

@@ -55,10 +55,12 @@
 //! The shield recognises the sign-in page by its markup, since at document start
 //! there is no status to read.
 //!
-//! ## Linux: the exchange is done before the window gets there
+//! ## WebKit: the exchange is done before the window gets there
 //!
 //! On WebKitGTK the in-page recovery above was not enough on its own: with dsh
-//! 0.3 the window still stayed on the sign-in page. So on Linux [`preload`] does
+//! 0.3 the window still stayed on the sign-in page. WKWebView lands on the
+//! sign-in page too, and gets past it only by way of that recovery. So on Linux
+//! and macOS [`preload`] does
 //! the exchange itself, from this process, the way the phone gateway already
 //! does (see `remote::upstream`), and puts the cookie it gets into the window's
 //! jar with `SameSite=None` — no rule about which request is cross-site can
@@ -80,7 +82,7 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Exchange `url`'s token for dsh's cookie from this process and put the cookie
 /// in the window's jar. Returns the address to send the window to instead of
 /// `url` — the same page without the token — or `None` when anything went wrong
-/// and `url` should be used as before. Linux only; see the module docs.
+/// and `url` should be used as before. Linux and macOS only; see the module docs.
 ///
 /// Must not run on the main thread, for the reason [`crate::cookies::purge`]
 /// gives: `set_cookie` blocks on the event loop.
@@ -175,7 +177,9 @@ fn to_jar(raw: &str, host: &str) -> Option<Cookie<'static>> {
     cookie.set_domain(host.to_string());
     cookie.set_path("/");
     cookie.set_same_site(SameSite::None);
-    cookie.set_secure(false);
+    // `Secure` is left unset rather than set to false: on macOS wry writes any
+    // value as NSHTTPCookieSecure, which makes the cookie HTTPS-only, and dsh is
+    // plain http. A WKWebView probe against dsh 0.3 saw exactly that.
     Some(cookie)
 }
 
@@ -363,6 +367,7 @@ mod tests {
         assert_eq!(cookie.path(), Some("/"));
         assert_eq!(cookie.same_site(), Some(tauri::webview::cookie::SameSite::None));
         assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.secure(), None, "any Secure value makes it HTTPS-only on macOS");
     }
 
     /// A token dsh will not take is the sign-in page, not a redirect.
