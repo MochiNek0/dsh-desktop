@@ -450,6 +450,11 @@ fn build_window(
         // other way: the server serving a page whose plugins did not load. See
         // `plugins::stall_watch`.
         .initialization_script(plugins::stall_watch())
+        // The failures dsh reports while it is serving — a preset whose plugin
+        // never started, a turn that ended on a rejected key — and the repair
+        // card drawn over dsh's page to answer them. See `doctor::runtime`.
+        .initialization_script(doctor::runtime::script())
+        .initialization_script(doctor::overlay_script())
         // Over dsh's refusal, for the moment between it loading and `auth`
         // getting the window past it. Document start is as early as there is,
         // and the reason the exchange itself cannot run here is that the token
@@ -478,6 +483,9 @@ fn build_window(
                     .is_some_and(|ours| payload.url().origin().ascii_serialization() == ours);
                 folder::page_finished(webview.app_handle(), on_dsh);
                 splash.flush(&webview);
+                if on_dsh {
+                    doctor::refresh(webview.app_handle());
+                }
                 // The chrome was just drawn by a fresh document that has no way
                 // of knowing whether the window is maximised, the login item is
                 // on, notifications are, this launch is running on no plugins,
@@ -2195,55 +2203,56 @@ fn restart_dsh(app: &tauri::AppHandle, into_plugins: bool) {
 /// is what the page looks like, not which plugin did it — [`safe_start`] is a
 /// way to get to the panel and find out, not a diagnosis.
 ///
-/// Silent when there is nothing to offer: a profile whose only plugins are
-/// dsh's own is one safe mode cannot repair, and the card on screen is then
-/// about something this app has no answer for.
+/// The repair doctor is the third answer: the card names what did not come up,
+/// and dsh's output says why. And the only one where there is nothing to set
+/// aside — a profile whose only plugins are dsh's own is one safe mode cannot
+/// repair, so the doctor's notice is put up without the question.
 ///
-/// On its own thread, like every other dialog here: [`dialog::confirm`] blocks
-/// until the click comes back on the main thread, and this is reached from the
-/// navigation handler, which runs on it.
+/// Answered on the main thread, where the navigation handler that reaches this
+/// runs; the restart it may lead to is started off it.
 fn plugins_stalled(app: &tauri::AppHandle, said: &str) {
+    let report = doctor::runtime::Report::new(doctor::runtime::Source::Stall, "", said, "");
     if !plugins::rescuable(app) {
+        doctor::report(app, report);
         return;
     }
 
     let blamed = plugins::blamed(app, said);
-    let app = app.clone();
 
-    std::thread::spawn(move || {
-        // Naming a plugin and setting every plugin aside are the same answer
-        // asked two different ways, so the button says which one this is.
-        let go = if blamed.is_empty() {
-            t!("停用所有插件并重启", "Restart with no plugins")
-        } else {
-            t!("停用它并重启", "Set it aside and restart")
-        };
+    // Naming a plugin and setting every plugin aside are the same answer
+    // asked two different ways, so the button says which one this is.
+    let go = if blamed.is_empty() {
+        t!("停用所有插件并重启", "Restart with no plugins")
+    } else {
+        t!("停用它并重启", "Set it aside and restart")
+    };
 
-        let agreed = dialog::confirm(
-            &app,
-            dialog::Ask {
-                title: t!("插件没能加载", "The plugins did not load").to_string(),
-                body: stall_question(&blamed),
-                choices: vec![
-                    dialog::Choice::new("stay", t!("先不管", "Leave it")),
-                    dialog::Choice::primary("safe", go),
-                ],
-                // Replaced by `confirm`; it is the channel send that answers.
-                answered: Box::new(|_, _| {}),
-            },
-            "safe",
-        );
-
-        if !agreed {
-            return;
-        }
-
-        if blamed.is_empty() {
-            safe_start(&app);
-        } else {
-            safe_start_only(&app, &blamed);
-        }
-    });
+    dialog::ask(
+        app,
+        dialog::Ask {
+            title: t!("插件没能加载", "The plugins did not load").to_string(),
+            body: stall_question(&blamed),
+            choices: vec![
+                dialog::Choice::new("stay", t!("先不管", "Leave it")),
+                dialog::Choice::new("doctor", t!("让 AI 诊断", "Diagnose with AI")),
+                dialog::Choice::primary("safe", go),
+            ],
+            answered: Box::new(move |app, id| match id {
+                "safe" => {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        if blamed.is_empty() {
+                            safe_start(&app);
+                        } else {
+                            safe_start_only(&app, &blamed);
+                        }
+                    });
+                }
+                "doctor" => doctor::report(app, report),
+                _ => {}
+            }),
+        },
+    );
 }
 
 /// What the stall dialog says, which depends on whether the card named anything

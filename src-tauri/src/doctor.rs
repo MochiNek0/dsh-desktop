@@ -16,6 +16,15 @@
 //! A repair that restarts dsh is remembered until dsh either comes up
 //! ([`recovered`]) or fails again, in which case the next card carries the
 //! conversation on and tells the model what was already tried.
+//!
+//! The same card also answers failures dsh reports *while it is serving*
+//! ([`report`]): a preset whose plugin never started, a turn that ended on a
+//! rejected key or an unreachable proxy. Those are seen in dsh's own page by
+//! [`runtime::script`], and the card is drawn over that page by `doctor.js`,
+//! which is injected there too — first as a small notice, and as the whole
+//! conversation once the user asks for a diagnosis. A repair of one is checked
+//! by doing again what failed, not by dsh coming up, so its attempt outlives
+//! [`recovered`] for a while; see [`RUNTIME_ATTEMPT`].
 
 mod actions;
 mod backup;
@@ -26,11 +35,12 @@ mod process;
 mod prompt;
 mod proxy;
 mod redact;
+pub mod runtime;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -46,6 +56,11 @@ const MODEL_MESSAGES: usize = 16;
 const MAX_STEPS: usize = 40;
 /// The picker's id for "DeepSeek, with the key typed on the card".
 const KEY_CHOICE: &str = "deepseek-key";
+/// How long a repair of a runtime failure is remembered after the restart that
+/// was meant to check it. dsh coming up says nothing about whether the preset
+/// now loads; the user doing again what failed does, and if it fails again
+/// within this long, the card carries the conversation on.
+const RUNTIME_ATTEMPT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub struct Doctor {
@@ -104,6 +119,10 @@ struct State {
     /// Bumped only by a new failure or a clear, so that a question asked while
     /// the checks are still running does not throw the checks away.
     episode: u64,
+    /// Runtime failures the user closed without asking about, by
+    /// [`runtime::Report::key`], so the same one does not come straight back.
+    /// Forgotten when dsh restarts; see [`clear`].
+    dismissed: Vec<String>,
 }
 
 struct Failure {
@@ -115,6 +134,15 @@ struct Failure {
     fix: bool,
     /// What was tried before this failure, if anything, as the model sees it.
     previous: Option<Value>,
+    /// Set for a failure dsh reported while serving; see [`report`].
+    runtime: Option<Runtime>,
+}
+
+struct Runtime {
+    key: String,
+    category: runtime::Category,
+    /// What the model is told about it beyond the detail.
+    facts: Value,
 }
 
 struct Detached {
@@ -122,6 +150,8 @@ struct Detached {
     generation: u64,
     /// The conversation that led to it, which the restart took off the card.
     messages: Vec<Message>,
+    /// Whether it was repairing a runtime failure.
+    runtime: bool,
 }
 
 struct Attempt {
@@ -130,6 +160,10 @@ struct Attempt {
     /// What the model is told was tried.
     previous: Value,
     messages: Vec<Message>,
+    /// Tried on a runtime failure: checked by the next report rather than by
+    /// dsh coming up. See [`RUNTIME_ATTEMPT`].
+    runtime: bool,
+    at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +218,45 @@ pub fn call(view: &str) -> String {
     format!("window.__dshDoctor && window.__dshDoctor({view})")
 }
 
+/// The card's own script and styles, injected into every document the window
+/// loads so it can be drawn over dsh's page; see [`report`].
+///
+/// The loading page loads the same `doctor.js` itself, at the end of its body,
+/// and that copy takes the hook over; this one only ever draws a runtime
+/// failure. The styles ride along as a string, read into the shadow root the
+/// card is built in, so nothing of them touches dsh's page.
+pub fn overlay_script() -> String {
+    let css = format!(
+        "{}\n{}",
+        include_str!("../../dist/doctor-overlay.css"),
+        include_str!("../../dist/doctor.css"),
+    );
+    format!(
+        "window.__DSH_DOCTOR_CSS__ = {css};\n\
+         window.__dshDoctorPaint = (function () {{\n{watcher}\n  return paint;\n}})();\n\
+         {js}",
+        css = serde_json::to_string(&css).expect("a string serializes"),
+        watcher = crate::controls::theme_watcher(OVERLAY_DARK),
+        js = include_str!("../../dist/doctor.js"),
+    )
+}
+
+/// The class `doctor-overlay.css` keys its dark tokens on.
+pub(crate) const OVERLAY_DARK: &str = "dsh-dr-dark";
+
+/// Draw the runtime card again on a page that was just loaded: dsh's page was
+/// reloaded under it, and the new document has never seen it.
+pub fn refresh(app: &AppHandle) {
+    let doctor = app.state::<Doctor>();
+    let state = doctor.inner.lock().unwrap();
+    if !is_runtime(&state) {
+        return;
+    }
+    let view = render(&state);
+    drop(state);
+    push(app, &view);
+}
+
 /// Remember a launch failure and draw its card.
 ///
 /// `rescue` and `fix` are the loading page's own offers for this failure, and
@@ -203,33 +276,136 @@ pub fn record_failure(
 ) {
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
-    state.generation = state.generation.wrapping_add(1);
-    state.episode = state.episode.wrapping_add(1);
-    let episode = state.episode;
-
     let attempt = state.attempt.take();
-    state.messages.clear();
-    let previous = attempt.map(|attempt| {
-        state.messages = attempt.messages;
-        for message in &mut state.messages {
-            message.actions.clear();
-        }
-        let note = t!(
-            "已尝试「{}」，dsh 仍然没有启动。新的错误在上方。",
-            "Tried \"{}\", and dsh still did not start. The new error is above.",
-            attempt.label
-        );
-        push_message(&mut state, Message::new(Role::Note, note));
-        attempt.previous
-    });
-
-    state.failure = Some(Failure {
+    let failure = Failure {
         title: title.to_string(),
         detail: detail.to_string(),
         rescue,
         fix,
-        previous,
+        previous: None,
+        runtime: None,
+    };
+    open(app, state, failure, attempt, deliver);
+}
+
+/// A failure dsh's page reported while dsh was serving; see [`runtime`].
+///
+/// Drawn over dsh's page as a notice the user can open or close. Ignored when
+/// it is not one worth a diagnosis, when the user already closed the same one
+/// since dsh last started, and when a card is already up with a conversation on
+/// it or a run going: a second failure is very often the first one's echo, and
+/// the conversation the user is in is not taken away from them for it.
+pub fn report(app: &AppHandle, report: runtime::Report) {
+    let Some(category) = runtime::classify(&report) else {
+        return;
+    };
+    let key = report.key();
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    if state.dismissed.contains(&key) {
+        return;
+    }
+    if let Some(failure) = &state.failure {
+        // A startup card is the loading page's, and the page that reported
+        // this cannot be showing at the same time; a late report loses.
+        let Some(current) = &failure.runtime else {
+            return;
+        };
+        if current.key == key || occupied(&state) || !state.messages.is_empty() {
+            return;
+        }
+    }
+    // A repair of a runtime failure that did not help: the conversation goes on.
+    let attempt = state
+        .attempt
+        .take()
+        .filter(|attempt| attempt.runtime && attempt.at.elapsed() < RUNTIME_ATTEMPT);
+    let detail = redact::redact_user_paths(&runtime::detail(&report, &runtime::recent_output()));
+    let failure = Failure {
+        title: category.title(),
+        detail,
+        rescue: crate::plugins::rescuable(app),
+        fix: false,
+        previous: None,
+        runtime: Some(Runtime {
+            key,
+            category,
+            facts: report.to_json(category),
+        }),
+    };
+    let handle = app.clone();
+    open(app, state, failure, attempt, move |js| crate::controls::eval(&handle, &js));
+}
+
+/// The runtime notice's close button: put it away without asking about it.
+/// A conversation or a run keeps it up; only the notice itself is closed here.
+pub fn dismiss(app: &AppHandle) {
+    let doctor = app.state::<Doctor>();
+    let mut state = doctor.inner.lock().unwrap();
+    let Some(key) = state
+        .failure
+        .as_ref()
+        .and_then(|failure| failure.runtime.as_ref())
+        .map(|runtime| runtime.key.clone())
+    else {
+        return;
+    };
+    if occupied(&state) {
+        return;
+    }
+    state.dismissed.push(key);
+    state.generation = state.generation.wrapping_add(1);
+    state.episode = state.episode.wrapping_add(1);
+    stop_request(&mut state);
+    state.failure = None;
+    state.messages.clear();
+    state.checks.clear();
+    state.checking = false;
+    state.blocked = None;
+    state.pending = None;
+    state.needs_key = false;
+    drop(state);
+    push(app, r#"{"active":false}"#);
+}
+
+/// Put `failure` on the card, carrying `attempt`'s conversation on if there is
+/// one, and start the environment checks and the model list behind it.
+fn open(
+    app: &AppHandle,
+    mut state: std::sync::MutexGuard<'_, State>,
+    mut failure: Failure,
+    attempt: Option<Attempt>,
+    deliver: impl Fn(String) + Send + 'static,
+) {
+    state.generation = state.generation.wrapping_add(1);
+    state.episode = state.episode.wrapping_add(1);
+    let episode = state.episode;
+
+    state.messages.clear();
+    let runtime = failure.runtime.is_some();
+    failure.previous = attempt.map(|attempt| {
+        state.messages = attempt.messages;
+        for message in &mut state.messages {
+            message.actions.clear();
+        }
+        let note = if runtime {
+            t!(
+                "已尝试「{}」，问题还在。新的报错在上方。",
+                "Tried \"{}\", and the problem is still there. The new error is above.",
+                attempt.label
+            )
+        } else {
+            t!(
+                "已尝试「{}」，dsh 仍然没有启动。新的错误在上方。",
+                "Tried \"{}\", and dsh still did not start. The new error is above.",
+                attempt.label
+            )
+        };
+        push_message(&mut state, Message::new(Role::Note, note));
+        attempt.previous
     });
+
+    state.failure = Some(failure);
     state.checks.clear();
     state.checking = true;
     state.blocked = None;
@@ -300,9 +476,18 @@ pub fn clear(app: &AppHandle) {
     // the answer's: still what was tried, should dsh fail again.
     if let Some(changes) = state.pending.take() {
         if state.attempt.is_none() {
-            state.attempt = Some(auto_fix_attempt(changes, &Repair::Restart, state.messages.clone()));
+            let runtime = is_runtime(&state);
+            state.attempt = Some(auto_fix_attempt(
+                changes,
+                &Repair::Restart,
+                state.messages.clone(),
+                runtime,
+            ));
         }
     }
+    // A new dsh: what the user closed may be fixed now, and if it is not, it
+    // is worth saying again.
+    state.dismissed.clear();
     if state.busy && state.repairing {
         // Dropped without being set: the run keeps its own handle, so only its
         // time limit still applies.
@@ -314,6 +499,7 @@ pub fn clear(app: &AppHandle) {
         state.detached = Some(Detached {
             generation: running,
             messages,
+            runtime: is_runtime(&state),
         });
     } else {
         stop_request(&mut state);
@@ -328,7 +514,12 @@ pub fn clear(app: &AppHandle) {
 }
 
 /// What the model is told, after a restart, about a repair that changed things.
-fn auto_fix_attempt(changes: Vec<String>, then: &Repair, messages: Vec<Message>) -> Attempt {
+fn auto_fix_attempt(
+    changes: Vec<String>,
+    then: &Repair,
+    messages: Vec<Message>,
+    runtime: bool,
+) -> Attempt {
     Attempt {
         label: t!("AI 修复", "the AI's repair").to_string(),
         previous: json!({
@@ -337,7 +528,17 @@ fn auto_fix_attempt(changes: Vec<String>, then: &Repair, messages: Vec<Message>)
             "thenPressed": then.id(),
         }),
         messages,
+        runtime,
+        at: Instant::now(),
     }
+}
+
+/// Whether the failure on the card is one dsh reported while serving.
+fn is_runtime(state: &State) -> bool {
+    state
+        .failure
+        .as_ref()
+        .is_some_and(|failure| failure.runtime.is_some())
 }
 
 /// End the request in flight, if any: its Node process is killed, and its
@@ -378,10 +579,20 @@ pub fn cancel(app: &AppHandle) {
 }
 
 /// dsh came up: whatever was tried worked, or was not needed.
+///
+/// Except for a repair of a runtime failure, which dsh coming up does not
+/// check: that is kept, with its backups, for the next [`report`].
 pub fn recovered(app: &AppHandle) {
     clear(app);
     let doctor = app.state::<Doctor>();
     let mut state = doctor.inner.lock().unwrap();
+    if state
+        .attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.runtime && attempt.at.elapsed() < RUNTIME_ATTEMPT)
+    {
+        return;
+    }
     if let Some(attempt) = state.attempt.take() {
         eprintln!("dsh-desktop: dsh came up after the doctor's \"{}\"", attempt.label);
     }
@@ -395,7 +606,9 @@ pub fn recovered(app: &AppHandle) {
 pub fn ask(app: &AppHandle, prompt: String) {
     let prompt: String = prompt.chars().take(4000).collect();
     let prompt = if prompt.trim().is_empty() {
-        prompt::default_prompt()
+        let doctor = app.state::<Doctor>();
+        let runtime = is_runtime(&doctor.inner.lock().unwrap());
+        prompt::default_prompt(runtime)
     } else {
         prompt
     };
@@ -593,13 +806,16 @@ pub fn act(app: &AppHandle, id: &str, plugin: Option<&str>) {
         return start(app, prompt::repair_prompt(), true);
     }
     if repair.restarts() {
+        let runtime = is_runtime(&state);
         let messages = std::mem::take(&mut state.messages);
         state.attempt = Some(match state.pending.take() {
-            Some(changes) => auto_fix_attempt(changes, &repair, messages),
+            Some(changes) => auto_fix_attempt(changes, &repair, messages, runtime),
             None => Attempt {
                 label: repair.label(),
                 previous: repair.to_json(),
                 messages,
+                runtime,
+                at: Instant::now(),
             },
         });
     }
@@ -776,6 +992,8 @@ fn finish_detached(
                 label: t!("AI 修复", "the AI's repair").to_string(),
                 previous,
                 messages,
+                runtime: detached.runtime,
+                at: Instant::now(),
             });
         }
     }
@@ -857,12 +1075,12 @@ fn run(
     cancel: &AtomicBool,
     progress: &dyn Fn(String),
 ) -> Result<(process::Answer, Offer), String> {
-    let (title, detail, history, offer, previous, choice) = {
+    let (title, detail, history, offer, previous, choice, runtime) = {
         let doctor = app.state::<Doctor>();
         let state = doctor.inner.lock().unwrap();
         let failure = state.failure.as_ref().ok_or(t!(
-            "启动失败上下文已清除。",
-            "The startup failure is no longer current."
+            "这次失败的上下文已清除。",
+            "The failure is no longer current."
         ))?;
         let choice = match state.choice.as_deref() {
             Some(KEY_CHOICE) => state
@@ -884,6 +1102,7 @@ fn run(
             offer(app, failure, !repair),
             failure.previous.clone(),
             choice,
+            failure.runtime.as_ref().map(|runtime| runtime.facts.clone()),
         )
     };
     let (node, dsh) = tools(app)?;
@@ -903,6 +1122,7 @@ fn run(
             history,
             actions: offer.describe(),
             previous,
+            runtime,
         },
     );
     let kind = if repair {
@@ -937,6 +1157,7 @@ fn view(state: &State) -> Value {
     json!({
         "active": true,
         "failure": { "title": failure.title, "detail": failure.detail },
+        "runtime": failure.runtime.as_ref().map(|runtime| runtime.category.as_str()),
         "checks": state.checks,
         "checking": state.checking,
         "blocked": state.blocked,
@@ -1005,6 +1226,7 @@ mod tests {
             rescue: false,
             fix: false,
             previous: None,
+            runtime: None,
         }
     }
 
@@ -1092,6 +1314,7 @@ mod tests {
             vec!["edited a".into()],
             &Repair::Restart,
             vec![message(Role::User, "why")],
+            false,
         );
         assert_eq!(attempt.previous["id"], "auto-fix");
         assert_eq!(attempt.previous["changes"][0], "edited a");
@@ -1115,12 +1338,47 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_failure_says_so_to_the_card() {
+        let mut runtime = failure();
+        runtime.runtime = Some(Runtime {
+            key: "rpc|agent-preset/invalid|session/create".into(),
+            category: runtime::Category::Plugins,
+            facts: json!({}),
+        });
+        let state = State {
+            failure: Some(runtime),
+            ..State::default()
+        };
+        assert!(is_runtime(&state));
+        assert_eq!(view(&state)["runtime"], "plugins");
+
+        let startup = State {
+            failure: Some(failure()),
+            ..State::default()
+        };
+        assert!(!is_runtime(&startup));
+        assert_eq!(view(&startup)["runtime"], Value::Null);
+    }
+
+    #[test]
+    fn a_runtime_prompt_points_at_the_runtime_causes() {
+        let runtime = prompt::system(false, true);
+        assert!(runtime.contains("never started"));
+        assert!(runtime.contains("does again what failed"));
+        assert!(!runtime.contains("SITUATION") && !runtime.contains("LOOK") && !runtime.contains("VERIFY"));
+        let startup = prompt::system(false, false);
+        assert!(startup.contains("fail to start"));
+        assert!(!startup.contains("never started"));
+    }
+
+    #[test]
     fn a_detached_repair_holds_off_the_next_one() {
         let state = State {
             failure: Some(failure()),
             detached: Some(Detached {
                 generation: 1,
                 messages: Vec::new(),
+                runtime: false,
             }),
             ..State::default()
         };

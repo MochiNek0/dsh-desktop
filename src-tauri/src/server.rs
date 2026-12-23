@@ -34,6 +34,34 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How many output lines to keep around for the failure message.
 const TAIL_LINES: usize = 30;
 
+/// How many lines of the running server's output [`recent_output`] keeps.
+///
+/// More than [`TAIL_LINES`]: a failure that happens while dsh is serving — a
+/// preset row whose plugin never started, a model that will not answer — is
+/// reported by the page long after the line that explains it was printed, with
+/// a whole boot's worth of output in between. See [`crate::doctor::report`].
+const RECENT_LINES: usize = 300;
+
+/// The running server's output, both streams, newest last. Emptied by every
+/// [`start`], so what it holds is always the current dsh's.
+static RECENT: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// The last `lines` lines the running dsh printed, oldest first.
+pub fn recent_output(lines: usize) -> Vec<String> {
+    let recent = RECENT.lock().unwrap();
+    let skip = recent.len().saturating_sub(lines);
+    recent.iter().skip(skip).cloned().collect()
+}
+
+fn remember(line: &str) {
+    let mut recent = RECENT.lock().unwrap();
+    if recent.len() == RECENT_LINES {
+        recent.pop_front();
+    }
+    recent.push_back(line.to_string());
+}
+
 /// What the reader threads report back to the UI.
 pub enum Event {
     /// The server is listening on this URL.
@@ -87,6 +115,7 @@ pub fn start(
         .current_dir(working_dir());
 
     let mut child = tethered(prepared)?;
+    RECENT.lock().unwrap().clear();
 
     #[cfg(windows)]
     let job = Job::hold(&child);
@@ -552,6 +581,7 @@ fn pump<R: Read + Send + 'static>(
 
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
             eprintln!("[dsh] {line}");
+            remember(&line);
 
             if let (false, Some(tx), Some(url)) = (ready, tx.as_ref(), parse_url(&line)) {
                 ready = true;

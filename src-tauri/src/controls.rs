@@ -383,6 +383,13 @@ pub enum Action {
     /// A DeepSeek API key typed on the doctor card, or empty to forget it.
     /// Checked and held in [`crate::doctor::set_key`]; never logged.
     DoctorKey(String),
+    /// dsh's page met a failure while dsh was serving; see
+    /// [`crate::doctor::runtime`]. Like [`Action::PluginsStalled`] it is the
+    /// page reporting, not asking: what it leads to is a notice the user can
+    /// open or close, and [`crate::doctor::report`] checks the code again.
+    DoctorReport(crate::doctor::runtime::Report),
+    /// Close the runtime notice without asking about it.
+    DoctorDismiss,
     /// Replace the profile's wildcard webserver host with loopback and start
     /// again. The loading page's third button, offered only on that failure;
     /// see [`crate::wildcard`].
@@ -523,6 +530,18 @@ pub fn action(url: &Url) -> Option<Action> {
         "doctor-key" => Some(Action::DoctorKey(
             query(url, "key").unwrap_or_default().chars().take(300).collect(),
         )),
+        "doctor-report" => query(url, "source")
+            .and_then(|source| crate::doctor::runtime::Source::parse(&source))
+            .and_then(|source| {
+                let code = query(url, "code")?;
+                Some(Action::DoctorReport(crate::doctor::runtime::Report::new(
+                    source,
+                    &code,
+                    &query(url, "message").unwrap_or_default(),
+                    &query(url, "place").unwrap_or_default(),
+                )))
+            }),
+        "doctor-dismiss" => Some(Action::DoctorDismiss),
         "fix-host" => Some(Action::FixHost),
         "plugins-stalled" => Some(Action::PluginsStalled(said(url))),
         "safe-off" => Some(Action::SafeOff),
@@ -711,6 +730,8 @@ pub fn perform(app: &AppHandle, action: Action) {
         Action::DoctorModel(id) => return crate::doctor::choose(app, &id),
         Action::DoctorUndo => return crate::doctor::undo(app),
         Action::DoctorKey(key) => return crate::doctor::set_key(app, &key),
+        Action::DoctorReport(report) => return crate::doctor::report(app, report),
+        Action::DoctorDismiss => return crate::doctor::dismiss(app),
         Action::FixHost => return crate::fix_host(app),
         Action::PluginsStalled(said) => return crate::plugins_stalled(app, &said),
         Action::SafeOff => return crate::safe_off(app),
@@ -2901,6 +2922,11 @@ mod tests {
             ("a dialog", crate::dialog::script(), "dsh-ask-dark"),
             ("the plugin panel", crate::panel::script(), "dsh-pp-dark"),
             ("the runtime chooser", crate::setup::script(), "dsh-su-dark"),
+            (
+                "the repair card over dsh's page",
+                crate::doctor::overlay_script(),
+                crate::doctor::OVERLAY_DARK,
+            ),
         ] {
             assert!(
                 script.contains(&theme_watcher(class)),

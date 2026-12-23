@@ -476,58 +476,9 @@
           <button id="error-copy"></button>
         </div>
         <p id="error-ask"></p>
-        <section id="doctor" hidden>
-          <header class="doctor-head">
-            <button id="doctor-back" class="doctor-back" type="button"><i class="doctor-chevron" aria-hidden="true"></i></button>
-            <span class="doctor-spark" aria-hidden="true"><i></i><i></i><i></i></span>
-            <h3 id="doctor-title"></h3>
-            <div class="doctor-picker" id="doctor-picker" hidden>
-              <button id="doctor-model" type="button" aria-haspopup="listbox" aria-expanded="false">
-                <span id="doctor-model-label"></span>
-                <i class="doctor-chevron" aria-hidden="true"></i>
-              </button>
-              <div id="doctor-menu" role="listbox" hidden></div>
-            </div>
-          </header>
-          <div id="doctor-body">
-            <p id="doctor-intro"></p>
-            <details id="doctor-failure">
-              <summary><span id="doctor-failure-title"></span><span id="doctor-failure-toggle"></span></summary>
-              <pre id="doctor-failure-detail"></pre>
-            </details>
-            <ul id="doctor-warnings" hidden></ul>
-            <div id="doctor-chat" role="log" aria-live="polite" hidden></div>
-          </div>
-          <div id="doctor-progress" role="status" hidden>
-            <span class="doctor-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-            <span id="doctor-doing"></span>
-            <span id="doctor-elapsed"></span>
-            <button id="doctor-stop" class="link" type="button"></button>
-          </div>
-          <form id="doctor-key" hidden>
-            <p id="doctor-key-title"></p>
-            <div class="doctor-key-row">
-              <input id="doctor-key-input" type="password" autocomplete="off" spellcheck="false" maxlength="300">
-              <button id="doctor-key-use" class="primary" type="submit"></button>
-              <button id="doctor-key-cancel" class="link" type="button"></button>
-            </div>
-            <p id="doctor-key-note"></p>
-          </form>
-          <button id="doctor-start" class="primary" type="button"></button>
-          <p id="doctor-privacy"></p>
-          <form id="doctor-form" hidden>
-            <textarea id="doctor-input" rows="1" maxlength="4000"></textarea>
-            <button id="doctor-send" type="submit"></button>
-          </form>
-          <footer class="doctor-foot">
-            <span id="doctor-meta"></span>
-            <span class="doctor-links">
-              <button id="doctor-undo" class="link danger" type="button" hidden></button>
-              <button id="doctor-logs" class="link" type="button"></button>
-              <button id="doctor-config" class="link" type="button"></button>
-            </span>
-          </footer>
-        </section>
+        <!-- Filled by doctor.js, which also draws the same card over dsh's own
+             page for failures dsh reports while it is serving. -->
+        <section id="doctor" hidden></section>
       </div>
     </main>
 

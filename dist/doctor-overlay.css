@@ -1,0 +1,226 @@
+/* The repair card over dsh's own page, for failures dsh reports while it is
+   serving. Read into a shadow root by doctor.js, ahead of doctor.css: this
+   gives it what the loading page otherwise would -- its tokens, its buttons --
+   and the two shapes it takes there: a notice in the corner, and a dialog
+   once a diagnosis is asked for. Nothing here reaches dsh's page, and nothing
+   of dsh's reaches the card but what is inherited, which `.rt` sets itself.
+
+   dsh's theme is the page's, not the system's, so the dark tokens hang off a
+   class the app's theme watcher sets (see controls.rs, `theme_watcher`) rather
+   than off a media query. */
+
+.rt {
+  --bg: #ffffff;
+  --fg: #1a1a1a;
+  --muted: #6b7280;
+  --line: #e9eaee;
+  --accent: #4d6bfe;
+  --danger: #d92d20;
+  --panel: #f6f7f9;
+  --glow: rgba(77, 107, 254, 0.12);
+  --doctor-warn: #b54708;
+  --doctor-ok: #067647;
+  --doctor-ok-soft: rgba(6, 118, 71, 0.07);
+  --doctor-danger-soft: rgba(217, 45, 32, 0.06);
+  --doctor-hover: rgba(15, 23, 42, 0.05);
+  --doctor-shadow: 0 2px 4px rgba(16, 24, 40, 0.04), 0 12px 32px rgba(16, 24, 40, 0.12);
+  --doctor-pop: 0 4px 6px rgba(16, 24, 40, 0.04), 0 16px 40px rgba(16, 24, 40, 0.14);
+  color-scheme: light;
+  color: var(--fg);
+  font: 13px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  text-align: left;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.rt.dsh-dr-dark {
+  --bg: #17171c;
+  --fg: #ececf1;
+  --muted: #9aa0ac;
+  --line: #2a2a33;
+  --danger: #f97066;
+  --panel: #1f1f26;
+  --glow: rgba(77, 107, 254, 0.2);
+  --doctor-warn: #fdb022;
+  --doctor-ok: #47cd89;
+  --doctor-ok-soft: rgba(71, 205, 137, 0.09);
+  --doctor-danger-soft: rgba(249, 112, 102, 0.09);
+  --doctor-hover: rgba(255, 255, 255, 0.06);
+  --doctor-shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.45);
+  --doctor-pop: 0 4px 6px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+.rt,
+.rt * {
+  box-sizing: border-box;
+}
+.rt ul,
+.rt ol,
+.rt pre,
+.rt h3 {
+  margin-top: 0;
+}
+
+/* The loading page's buttons. */
+.rt button {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 15px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--fg);
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, filter 120ms ease;
+}
+.rt button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.rt button:active:not([disabled]) {
+  transform: translateY(0.5px);
+}
+.rt button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.rt button.primary:hover {
+  filter: brightness(1.08);
+}
+
+@keyframes doctor-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+}
+@keyframes doctor-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ----------------------------------------------------------- the notice -- */
+
+.rt #doctor {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: min(380px, calc(100vw - 40px));
+  margin: 0;
+  padding: 14px 16px 16px;
+  /* Not a scroller: the model menu hangs off the header and opens past the
+     card's edge, upward here, and a card that clips would cut it off. The
+     notice is short enough not to need one. */
+  overflow: visible;
+  border-radius: 16px;
+  background: var(--bg);
+  box-shadow: var(--doctor-shadow), 0 0 0 0.5px var(--line);
+  border-color: transparent;
+  pointer-events: auto;
+  transform-origin: bottom right;
+  animation: doctor-in 220ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+/* The notice also says what failed, since there is no error page above it. */
+.rt #doctor-failure {
+  margin-top: 12px;
+}
+.rt:not(.open) #doctor #doctor-model {
+  max-width: 150px;
+}
+.rt:not(.open) #doctor-start {
+  width: 100%;
+}
+/* The notice is short: what failed, one sentence and a button. The links
+   belong to the conversation. */
+.rt:not(.open) .doctor-foot {
+  display: none;
+}
+/* The close button belongs to the notice, the back button to the dialog. */
+.rt #doctor .doctor-close {
+  display: inline-flex;
+  margin-right: -6px;
+}
+
+/* ----------------------------------------------------------- the dialog -- */
+
+.rt.open {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(var(--dsh-titlebar-height, 36px) + 12px) 16px 20px;
+  background: rgba(15, 15, 20, 0.28);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  pointer-events: auto;
+  animation: doctor-fade 160ms ease-out;
+}
+.rt.open.dsh-dr-dark {
+  background: rgba(0, 0, 0, 0.5);
+}
+.rt.open #doctor {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  height: min(800px, 100%);
+  padding: 14px 20px 16px;
+  /* The conversation scrolls in #doctor-body; the card itself does not clip,
+     for the same menu. */
+  overflow: visible;
+  border-radius: 18px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 0 0 0.5px var(--line);
+  transform-origin: center;
+  animation: doctor-in 200ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+.rt.open #doctor > * {
+  flex: none;
+}
+.rt.open .doctor-head {
+  margin: 0 -20px;
+  padding: 0 14px 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.rt.open #doctor-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-right: -14px;
+  padding: 0 14px 16px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.rt.open #doctor-start {
+  align-self: flex-start;
+}
+.rt.open #doctor .doctor-back {
+  display: inline-flex;
+}
+.rt.open #doctor .doctor-close {
+  display: none;
+}
+/* Pointing down: back to the corner, not back a page. */
+.rt.open .doctor-back .doctor-icon {
+  transform: rotate(-90deg);
+}
+.rt.open .doctor-foot {
+  margin-top: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rt #doctor,
+  .rt.open,
+  .rt.open #doctor {
+    animation: none;
+  }
+}
