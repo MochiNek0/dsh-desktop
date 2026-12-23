@@ -552,6 +552,12 @@ fn stop_request(state: &mut State) {
     state.steps.clear();
 }
 
+/// The app is quitting: take down any agent still running, and the `dsh plugin`
+/// or pnpm a repair may have it running. See `process::stop_all`.
+pub fn stop_all() {
+    process::stop_all();
+}
+
 /// The card's cancel button: stop waiting for an answer that is taking too long.
 pub fn cancel(app: &AppHandle) {
     let doctor = app.state::<Doctor>();

@@ -151,6 +151,16 @@ pub fn label(row: &Row) -> String {
     }
 }
 
+/// Set by a "quit" answer to [`confirm_exit`], so the `app.exit` it triggers is
+/// not asked again. Cleared by [`forget_leaving`] when a later question in the
+/// same quit is answered "stay", or every later quit would skip this one.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// See [`LEAVING`] and [`crate::quit_declined`].
+pub fn forget_leaving() {
+    LEAVING.store(false, Ordering::Relaxed);
+}
+
 /// Ask before a quit that would cut a turn short, and answer whether the quit
 /// has been held for that. Beside [`crate::dsh::confirm_exit`] and
 /// `remote::confirm_exit`, in `main`'s `ExitRequested`.
@@ -169,9 +179,6 @@ pub fn label(row: &Row) -> String {
 /// going down. And with no plugin reporting — safe mode, a page still loading —
 /// the look is idle and the quit goes through as it always did.
 pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
-    /// Set by the answer, so the `app.exit` it triggers is not asked again.
-    static LEAVING: AtomicBool = AtomicBool::new(false);
-
     if LEAVING.load(Ordering::Relaxed) || code == Some(tauri::RESTART_EXIT_CODE) {
         return false;
     }
@@ -197,6 +204,8 @@ pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
                 if id == "quit" {
                     LEAVING.store(true, Ordering::Relaxed);
                     app_for_answer.exit(code.unwrap_or(0));
+                } else {
+                    crate::quit_declined();
                 }
             }),
         },

@@ -1267,6 +1267,16 @@ pub fn cloudflare(app: &AppHandle, token: &str, hostname: &str) {
     });
 }
 
+/// Set by a "quit" answer to [`confirm_exit`], so the `app.exit` it triggers is
+/// not asked again. Cleared by [`forget_leaving`] when a later question in the
+/// same quit is answered "stay", or every later quit would skip this one.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// See [`LEAVING`] and [`crate::quit_declined`].
+pub fn forget_leaving() {
+    LEAVING.store(false, Ordering::Relaxed);
+}
+
 /// The app is being asked to quit while a public tunnel is up.
 ///
 /// `true` holds the exit open. A tunnel that is taken down silently at exit is
@@ -1283,9 +1293,6 @@ pub fn cloudflare(app: &AppHandle, token: &str, hostname: &str) {
 /// again: an update's "restart now" arrives here too, and quitting in its place
 /// would leave the user without the app and without the update.
 pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
-    /// Set by the answer, so the `app.exit` it triggers is not asked again.
-    static LEAVING: AtomicBool = AtomicBool::new(false);
-
     if LEAVING.load(Ordering::Relaxed) {
         return false;
     }
@@ -1320,6 +1327,8 @@ pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
                     } else {
                         app_for_answer.exit(code.unwrap_or(0));
                     }
+                } else {
+                    crate::quit_declined();
                 }
             }),
         },

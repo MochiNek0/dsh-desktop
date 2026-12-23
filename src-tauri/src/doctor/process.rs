@@ -168,13 +168,19 @@ fn run_node(
     #[cfg(unix)]
     crate::server::group_leader(&mut command);
 
-    let mut child = command.spawn().map_err(|error| {
+    // Tethered, held in a job and listed in `LIVE`: a repair is running `dsh
+    // plugin` and pnpm against the profile, and quitting the app must not leave
+    // that writing with no app left to undo it. See [`stop_all`].
+    let mut child = crate::server::tethered(command).map_err(|error| {
         t!(
             "无法启动 Doctor 的 Node 进程：{}",
             "Could not start Doctor's Node process: {}",
             error
         )
     })?;
+    #[cfg(windows)]
+    let _job = crate::server::Job::hold(&child);
+    let _live = Live::add(child.id());
     // Both pipes are drained while the child runs: a pipe read only after the
     // child exits can fill up and block it, which then looks like a timeout.
     let (events, received) = mpsc::channel();
@@ -182,7 +188,7 @@ fn run_node(
     let stderr = drain(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(error) = stdin.write_all(input.as_bytes()) {
-            crate::server::kill_tree(&mut child);
+            stop(&mut child);
             return Err(t!(
                 "无法向 Doctor 发送诊断：{}",
                 "Could not hand the diagnostics to Doctor: {}",
@@ -203,18 +209,27 @@ fn run_node(
     };
     let status = loop {
         take(&mut last);
-        if let Some(status) = child
-            .try_wait()
+        // Reaped and taken off the list under one lock, so `stop_all` never
+        // signals a pid that has already been handed back to the system.
+        let waited = {
+            let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let waited = child.try_wait();
+            if matches!(waited, Ok(Some(_))) {
+                live.retain(|&pid| pid != child.id());
+            }
+            waited
+        };
+        if let Some(status) = waited
             .map_err(|error| t!("无法等待 Doctor：{}", "Could not wait for Doctor: {}", error))?
         {
             break status;
         }
         if cancel.load(Ordering::SeqCst) {
-            crate::server::kill_tree(&mut child);
+            stop(&mut child);
             return Err(CANCELLED.into());
         }
         if started.elapsed() > kind.timeout() {
-            crate::server::kill_tree(&mut child);
+            stop(&mut child);
             return Err(t!(
                 "AI 诊断超时。请检查网络后重试。",
                 "The AI diagnosis timed out. Check the network and try again."
@@ -255,6 +270,52 @@ fn run_node(
         return Err(error.to_string());
     }
     Ok(result)
+}
+
+/// The agents running now, by pid. Each was made a process-group leader by
+/// `group_leader` on Unix, so its pid is also its whole tree's group.
+static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Kill an agent this run is giving up on. Off [`LIVE`] first, under its lock,
+/// so [`stop_all`] cannot reach the pid between `kill_tree` reaping it and the
+/// [`Live`] guard letting go.
+fn stop(child: &mut std::process::Child) {
+    LIVE.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|&pid| pid != child.id());
+    crate::server::kill_tree(child);
+}
+
+/// A pid's place in [`LIVE`], given up when the run ends however it ends.
+struct Live(u32);
+
+impl Live {
+    fn add(pid: u32) -> Self {
+        LIVE.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|&pid| pid != self.0);
+    }
+}
+
+/// Kill every agent still running, with whatever it started: the app is going
+/// away, and the thread watching each one goes with it.
+///
+/// The lock is held throughout, and every path that reaps an agent takes it
+/// first (see `run_node`), so no pid here can have been reused yet.
+pub fn stop_all() {
+    let live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for &pid in live.iter() {
+        crate::server::kill_tree_by_pid(pid);
+    }
 }
 
 /// Read stdout line by line on a thread of its own, sending each JSON line on.

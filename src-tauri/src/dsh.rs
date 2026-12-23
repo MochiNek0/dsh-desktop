@@ -1294,7 +1294,7 @@ pub(crate) fn run(app: &AppHandle, args: &[&OsStr], report: &Report) -> Result<b
         } else if let Some(text) = line.strip_prefix("::error ") {
             failure = Some(text.to_string());
         } else {
-            eprintln!("[bootstrap] {line}");
+            crate::server::echo("bootstrap", &line);
         }
     }
 
@@ -1490,6 +1490,16 @@ fn hint(message: &str) -> Option<&'static str> {
     }
 }
 
+/// Set by a "quit" answer to [`confirm_exit`], so the `app.exit` it triggers is
+/// not asked again. Cleared by [`forget_leaving`] when a later question in the
+/// same quit is answered "stay", or every later quit would skip this one.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// See [`LEAVING`] and [`crate::quit_declined`].
+pub fn forget_leaving() {
+    LEAVING.store(false, Ordering::Relaxed);
+}
+
 /// Ask before a quit that would cut a running install or update short, and
 /// answer whether the quit has been held for that. The `remote::confirm_exit`
 /// of installs.
@@ -1500,9 +1510,6 @@ fn hint(message: &str) -> Option<&'static str> {
 /// installs one again. That happened to an update to 0.2.1-rc.2 whose progress
 /// bar sat at the end for minutes and was taken for hung.
 pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
-    /// Set by the answer, so the `app.exit` it triggers is not asked again.
-    static LEAVING: AtomicBool = AtomicBool::new(false);
-
     if LEAVING.load(Ordering::Relaxed) || RUNNING.lock().unwrap().is_none() {
         return false;
     }
@@ -1533,6 +1540,8 @@ pub fn confirm_exit(app: &AppHandle, code: Option<i32>) -> bool {
                     } else {
                         app_for_answer.exit(code.unwrap_or(0));
                     }
+                } else {
+                    crate::quit_declined();
                 }
             }),
         },

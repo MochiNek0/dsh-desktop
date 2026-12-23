@@ -68,6 +68,14 @@ type Home = Arc<RwLock<Option<Url>>>;
 /// How long to sit on the boot message before telling the user it is slow.
 const SLOW_BOOT: Duration = Duration::from_secs(20);
 
+/// How long a `dsh web` may go without serving or exiting before the boot stops
+/// it and says so. Without a limit, one that hangs on the way up — a plugin
+/// whose activation never returns, a network wait inside dsh — held [`BUSY`]
+/// for as long as it hung, and every way out (restart, safe mode, an update)
+/// answered "dsh is starting" until the app was quit. Stopped, it ends in the
+/// ordinary failure card, which has all of those on it.
+const BOOT_GIVE_UP: Duration = Duration::from_secs(5 * 60);
+
 /// How many times in a row a `dsh web` that died young is started again before
 /// the app stops trying and says so; see [`watch`].
 ///
@@ -323,6 +331,7 @@ fn shut_down(handle: &tauri::AppHandle, server: &Mutex<Option<server::Server>>) 
     }
     dsh::stop();
     plugins::stop();
+    doctor::stop_all();
     // Before the server, because what this takes down is a socket bound
     // to every interface on the machine — and, on a public channel, a
     // `cloudflared` holding a connection to Cloudflare's edge. See
@@ -334,6 +343,15 @@ fn shut_down(handle: &tauri::AppHandle, server: &Mutex<Option<server::Server>>) 
     if let Some(child) = server.lock().unwrap().as_mut() {
         child.stop();
     }
+}
+
+/// One of the quit questions in `ExitRequested` was answered "stay". The ones
+/// before it in that chain were answered "quit" and remember it so the re-sent
+/// exit skips them; this quit is over, so the next one has to ask again.
+pub(crate) fn quit_declined() {
+    dsh::forget_leaving();
+    status::forget_leaving();
+    remote::forget_leaving();
 }
 
 /// [`shut_down`] for a caller that has only the handle.
@@ -1695,7 +1713,7 @@ fn serve_started(
     match started {
         Ok((child, events)) => {
             *session.server.lock().unwrap() = Some(child);
-            if serve(window, &session.origin, &session.splash, &session.auth, &events) {
+            if serve(window, session, &events) {
                 watch(window, session, events);
             }
         }
@@ -1943,6 +1961,16 @@ fn resume(window: &WebviewWindow, session: &Session) -> Result<Receiver<server::
     // [`RESTARTS`] times over. Its own line goes to the terminal; there is
     // nothing on screen here but dsh's own connection indicator.
     plugins::audit(app);
+
+    // Safe mode holds across a crash restart as it does across a start: a
+    // plugin command run since (the panel's update check, a removal) may have
+    // put the set-aside plugins back, and restarting into them is restarting
+    // into the failure safe mode is for. See `start`.
+    if plugins::safe(app) {
+        if let Err(why) = plugins::engage_recorded(app) {
+            eprintln!("dsh-desktop: could not keep the plugins off the layer stack: {why}");
+        }
+    }
 
     let was = served_port(&session.origin);
     let mut outcome = attempt(window, session, was);
@@ -2482,6 +2510,12 @@ fn look_for_updates(app: &tauri::AppHandle, session: &Session) {
 fn check_plugin_updates(app: &tauri::AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
+        // Not in safe mode: `dsh plugin outdated` is a plugin command, and dsh
+        // reconciles the layer stack after every one that exits 0 — putting
+        // back the very plugins safe mode set aside. See [`plugins::engage`].
+        if plugins::safe(&app) {
+            return;
+        }
         if plugins::check_updates(&app).is_some() {
             controls::sync_plugin_updates(&app);
         }
@@ -2726,13 +2760,10 @@ fn window_is_visible(app: &tauri::AppHandle) -> bool {
 /// Block until the server is serving or has given up, reporting either into the
 /// loading page. `true` once the window has been handed over to it, which is
 /// also when there is something left to watch; see [`watch`].
-fn serve(
-    window: &WebviewWindow,
-    origin: &Origin,
-    splash: &Splash,
-    auth: &auth::Retry,
-    events: &Receiver<server::Event>,
-) -> bool {
+fn serve(window: &WebviewWindow, session: &Session, events: &Receiver<server::Event>) -> bool {
+    let (origin, splash, auth) = (&session.origin, &session.splash, &session.auth);
+    let started = std::time::Instant::now();
+    let mut gave_up = false;
     loop {
         match events.recv_timeout(SLOW_BOOT) {
             Ok(server::Event::Ready(url)) => {
@@ -2789,7 +2820,14 @@ fn serve(
                 // that throws is an exit with no URL ever printed — this branch
                 // exactly.
                 let fix = wildcard::spotted(&output);
-                let detail = if output.is_empty() {
+                let detail = if gave_up {
+                    t!(
+                        "dsh 启动了 {} 分钟仍未开始服务，已将它停止。它的输出：\n\n{}",
+                        "dsh had not begun serving after {} minutes, so it was stopped. Its output:\n\n{}",
+                        BOOT_GIVE_UP.as_secs() / 60,
+                        output
+                    )
+                } else if output.is_empty() {
                     t!(
                         "dsh 在开始服务前就退出了，且没有任何输出。",
                         "dsh exited before it began serving, without printing anything."
@@ -2804,7 +2842,11 @@ fn serve(
                 };
                 splash.failed(
                     window,
-                    t!("dsh 已退出", "dsh exited"),
+                    if gave_up {
+                        t!("dsh 启动超时", "dsh took too long to start")
+                    } else {
+                        t!("dsh 已退出", "dsh exited")
+                    },
                     &if fix {
                         format!("{}\n\n{detail}", wildcard::explain(window.app_handle()))
                     } else {
@@ -2819,6 +2861,19 @@ fn serve(
             // Only the deliberate stops reach here after a `Ready`, and those
             // are the watcher's business rather than this one's; see [`watch`].
             Ok(server::Event::Exited(_)) => return false,
+            Err(RecvTimeoutError::Timeout) if !gave_up && started.elapsed() >= BOOT_GIVE_UP => {
+                // Stopped rather than abandoned: its stdout closing is what
+                // sends the `Failed` above, with the output it did print.
+                //
+                // Taken out of the slot, not stopped in it: `stop` reaps the
+                // child, and a restart stopping it a second time would signal a
+                // pid that may already belong to something else.
+                gave_up = true;
+                let server = session.server.lock().unwrap().take();
+                if let Some(mut server) = server {
+                    server.stop();
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 splash.status(
                     window,

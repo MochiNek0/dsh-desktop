@@ -110,6 +110,12 @@ pub async fn serve(
             // between the SYN and here — not the listener's. Anything that
             // really takes the listener down ends the process, which takes this
             // task with it.
+            //
+            // But not always one client's: out of descriptors (EMFILE, and a
+            // macOS GUI app's soft limit is 256) every accept fails at once,
+            // and retrying straight away spins a core until one frees up. A
+            // pause costs a reset client nothing and gives the rest time.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         };
 

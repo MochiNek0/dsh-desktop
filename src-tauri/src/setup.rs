@@ -46,6 +46,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -333,9 +334,24 @@ pub fn manage(app: &AppHandle) {
     // One panel at a time. The boot's is not reachable behind itself, but a
     // second click on the menu item while the first is still up would replace
     // the pending answer and leave the first loop waiting on a dead channel.
-    if PENDING.lock().unwrap().is_some() {
+    //
+    // `PENDING` alone does not say so: it is empty while the panel scans (up to
+    // a minute) and while an install or uninstall it started is running, and a
+    // click then started a second panel beside the first — and with it a second
+    // install. So the whole of `show` is claimed, and the claim let go however
+    // it ends.
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    struct Claim;
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            OPEN.store(false, Ordering::SeqCst);
+        }
+    }
+
+    if PENDING.lock().unwrap().is_some() || OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _claim = Claim;
 
     let status = |text: &str, percent: f64| crate::setup_status(app, text, percent);
     show(app, &status, Mode::Manage);

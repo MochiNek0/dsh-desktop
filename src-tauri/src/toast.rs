@@ -269,13 +269,16 @@ pub fn raise(app: &AppHandle, title: String, body: String, click: Option<crate::
 
         #[cfg(not(target_os = "macos"))]
         {
+            // Raised by the page, which named nothing to go to: no answer to
+            // wait for, so no slot. Under XDG the wait only ends when the
+            // server says the toast closed, and GNOME and KDE keep expired
+            // banners in their history without saying so — eight of these
+            // parked for good and no later toast's buttons were heard again.
+            let Some(click) = click else {
+                return;
+            };
             if LISTENING.fetch_add(1, Ordering::Relaxed) < LISTENERS {
                 let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-                    let Some(click) = &click else {
-                        // Raised by the page, which named nothing to go to.
-                        return;
-                    };
-
                     match press(response) {
                         Some(Press::Open) => {
                             crate::reveal(&app);

@@ -3,11 +3,15 @@
 use std::path::Path;
 
 /// Field names whose value is a secret, matched case-insensitively.
-const KEYS: [&str; 7] = [
+/// The same list as the agent's own redactor in `doctor_agent/tools.mjs`.
+const KEYS: [&str; 10] = [
     "api_key",
     "api-key",
     "apikey",
     "authorization",
+    "cookie",
+    "credential",
+    "passwd",
     "password",
     "secret",
     "token",
@@ -142,7 +146,11 @@ fn assignment_spans(line: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for key in KEYS {
         for (found, _) in lowered.match_indices(key) {
-            let after = found + key.len();
+            let mut after = found + key.len();
+            // The quote that closes a JSON or YAML key: `"apiKey": "…"`.
+            if after < limit && matches!(bytes[after], b'"' | b'\'') {
+                after += 1;
+            }
             if after >= limit {
                 continue;
             }
@@ -218,6 +226,16 @@ mod tests {
             redact("api_key=sk-secret\nAuthorization: Bearer abc.def\nproxy=http://user:pass@host:8080"),
             "api_key=<redacted>\nAuthorization: Bearer <redacted>\nproxy=http://<redacted>@host:8080"
         );
+    }
+
+    #[test]
+    fn redacts_json_and_yaml_style_keys() {
+        assert_eq!(
+            redact(r#"{"apiKey":"abc123","token": "t0k","password":hunter2}"#),
+            r#"{"apiKey":<redacted>,"token": <redacted>,"password":<redacted>}"#
+        );
+        assert_eq!(redact("'secret': xyz"), "'secret': <redacted>");
+        assert_eq!(redact("max_tokens: 4096"), "max_tokens: 4096");
     }
 
     #[test]

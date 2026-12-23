@@ -197,6 +197,30 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// [`kill_tree`] for a child known only by pid, and without the wait: for a
+/// registry of children whose owning thread does the reaping.
+///
+/// Only for a child spawned with [`group_leader`] and not yet reaped — the
+/// caller's lock has to guarantee the second — since on Unix it signals the
+/// whole group by that number.
+pub fn kill_tree_by_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    // SAFETY: a signal to a group whose leader the caller spawned and has not
+    // reaped, so the number cannot have been reused.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
 /// Put a child in a process group of its own, so that [`kill_tree`] can take
 /// down everything it goes on to spawn.
 ///
@@ -567,6 +591,17 @@ fn working_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+/// Echo one line of a child's output to the terminal, if there still is one.
+///
+/// Not `eprintln!`, which panics when the write fails: started from a terminal
+/// that was then closed, stderr answers EIO, and the panic takes the thread
+/// draining the child's pipe with it — the pipe fills, the child blocks on its
+/// next write, and the exit that would have said so never arrives.
+pub fn echo(prefix: &str, line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "[{prefix}] {line}");
+}
+
 /// Read one child stream to EOF, mirroring it to our own log and remembering the
 /// tail. When `tx` is present, the first URL line resolves the channel and EOF
 /// ends it — as a [`Event::Failed`] if no URL ever came, and as an
@@ -580,7 +615,7 @@ fn pump<R: Read + Send + 'static>(
         let mut ready = false;
 
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            eprintln!("[dsh] {line}");
+            echo("dsh", &line);
             remember(&line);
 
             if let (false, Some(tx), Some(url)) = (ready, tx.as_ref(), parse_url(&line)) {

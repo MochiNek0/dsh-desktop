@@ -486,12 +486,54 @@ fn read(app: &AppHandle) -> Map<String, Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Map::new();
     };
-    match serde_json::from_str::<Value>(&text) {
-        // A JSON document that is not an object — `null`, a list, a bare number
-        // — is as unusable as a corrupt one, and is treated the same way.
+    parse(&text)
+}
+
+/// A JSON document that is not an object — `null`, a list, a bare number — is
+/// as unusable as a corrupt one, and is treated the same way.
+fn parse(text: &str) -> Map<String, Value> {
+    match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
     }
+}
+
+/// The document a write starts from, which — unlike [`read`] — must not
+/// mistake "could not read it just now" for "there is nothing in it".
+///
+/// On Windows an antivirus scan or the indexer holds the file for a moment with
+/// a sharing violation; answering that with an empty map would have the write
+/// save its one key over every other preference — pairings, shortcuts, the
+/// channel, the window. So a missing file is empty, a transient failure is
+/// retried, and one that persists refuses the write (`None`). A file that reads
+/// but does not parse is kept beside it as `desktop.json.bad` before it is
+/// replaced, since a hand edit gone wrong is still someone's settings.
+fn read_for_write(path: &std::path::Path) -> Option<Map<String, Value>> {
+    let mut attempt = 0;
+    let text = loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) => break text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Map::new())
+            }
+            Err(error) => {
+                attempt += 1;
+                if attempt >= 5 {
+                    eprintln!(
+                        "dsh-desktop: could not read the settings to update them: {error}"
+                    );
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+            }
+        }
+    };
+
+    let map = parse(&text);
+    if map.is_empty() && !text.trim().is_empty() {
+        let _ = std::fs::copy(path, path.with_extension("json.bad"));
+    }
+    Some(map)
 }
 
 /// Set one key, keeping every other key the file already had.
@@ -515,7 +557,9 @@ fn write(app: &AppHandle, key: &str, value: Value) {
     let _writing = WRITING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut document = read(app);
+    let Some(mut document) = read_for_write(&path) else {
+        return;
+    };
     document.insert(key.to_string(), value);
 
     let Ok(text) = serde_json::to_string_pretty(&Value::Object(document)) else {
@@ -529,7 +573,15 @@ fn write(app: &AppHandle, key: &str, value: Value) {
     }
 
     let staged = path.with_extension("json.tmp");
-    let saved = std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, &path));
+    // Flushed before the rename, or a power cut can leave the new name
+    // pointing at a file whose contents never reached the disk.
+    let saved = std::fs::File::create(&staged)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&staged, &path));
     if let Err(error) = saved {
         // Losing a preference is not a reason to interrupt anyone; the setting
         // simply reverts next launch.

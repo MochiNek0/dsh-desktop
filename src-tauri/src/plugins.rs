@@ -675,10 +675,31 @@ fn captured(mut command: Command, timeout: Duration) -> Option<String> {
     #[cfg(unix)]
     crate::server::group_leader(&mut command);
 
-    let mut child = crate::server::tethered(command).ok()?;
+    // Never beside an install: `outdated` is a plugin command too, and dsh
+    // re-syncs the profile's manifest after it from what it read at the start —
+    // over whatever the install wrote meanwhile. Checked and listed under the
+    // install's own lock, so `run` either sees this check or this sees it.
+    let (generation, mut child) = {
+        let running = RUNNING.lock().unwrap();
+        if running.is_some() {
+            return None;
+        }
+        // Read under the lock `run` cancels under, so only a cancel that lands
+        // after this check is listed can change it.
+        let generation = CHECKS_CANCELLED.load(Ordering::SeqCst);
+        let child = crate::server::tethered(command).ok()?;
+        CHECKING.lock().unwrap().push(child.id());
+        (generation, child)
+    };
     #[cfg(windows)]
     let _job = crate::server::Job::hold(&child);
-    let mut stdout = child.stdout.take()?;
+    let pid = child.id();
+    let forget = || CHECKING.lock().unwrap().retain(|&other| other != pid);
+    let Some(mut stdout) = child.stdout.take() else {
+        forget();
+        crate::server::kill_tree(&mut child);
+        return None;
+    };
 
     // Drained on a thread of its own: a child that fills the pipe would block on
     // the write while this blocked on the exit, and nothing would break the tie.
@@ -690,12 +711,22 @@ fn captured(mut command: Command, timeout: Duration) -> Option<String> {
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        // Reaped and taken off the list under one lock: see [`stop_checks`].
+        let waited = {
+            let mut checking = CHECKING.lock().unwrap();
+            let waited = child.try_wait();
+            if !matches!(waited, Ok(None)) {
+                checking.retain(|&other| other != pid);
+            }
+            waited
+        };
+        match waited {
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
+                forget();
                 crate::server::kill_tree(&mut child);
                 return None;
             }
@@ -704,7 +735,35 @@ fn captured(mut command: Command, timeout: Duration) -> Option<String> {
     }
 
     let printed = reader.join().ok()?;
+    // Killed by an install starting: what it printed is half an answer, and
+    // an empty list kept as the latest would clear the update marks.
+    if CHECKS_CANCELLED.load(Ordering::SeqCst) != generation {
+        return None;
+    }
     Some(String::from_utf8_lossy(&printed).into_owned())
+}
+
+/// The update checks running now, by pid; see [`captured`].
+static CHECKING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Bumped each time [`stop_checks`] kills the checks in flight, so each can tell
+/// that it was.
+static CHECKS_CANCELLED: AtomicU64 = AtomicU64::new(0);
+
+/// Kill every update check in flight. Called by [`run`] with the install's slot
+/// already claimed, so no new one can start behind it.
+///
+/// Under [`CHECKING`]'s lock, which every reap of a check also takes, so no pid
+/// here has been handed back to the system yet.
+fn stop_checks() {
+    let mut checking = CHECKING.lock().unwrap();
+    if checking.is_empty() {
+        return;
+    }
+    CHECKS_CANCELLED.fetch_add(1, Ordering::SeqCst);
+    for pid in checking.drain(..) {
+        crate::server::kill_tree_by_pid(pid);
+    }
 }
 
 /// Pull `(name, installed, latest)` out of what `pnpm outdated --no-table`
@@ -2892,6 +2951,9 @@ fn run(mut command: Command, log: &Log) -> Result<Outcome, String> {
         )
         .to_string());
     }
+    // An update check started before this would re-sync the manifest from
+    // what it read before pnpm changed it. See [`captured`].
+    stop_checks();
 
     let mut child = crate::server::tethered(command).map_err(|error| error.to_string())?;
     let stdout = child.stdout.take().ok_or("stdout is piped")?;
@@ -2918,7 +2980,7 @@ fn run(mut command: Command, log: &Log) -> Result<Outcome, String> {
     let mut blamed = HashSet::new();
     let mut stuck = false;
     for line in rx {
-        eprintln!("[plugin] {line}");
+        crate::server::echo("plugin", &line);
         codes.extend(pnpm_codes(&line));
         blamed.extend(pnpm_blamed(&line));
         stuck |= pnpm_stuck(&line);

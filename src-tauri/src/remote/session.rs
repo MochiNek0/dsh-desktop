@@ -240,9 +240,16 @@ impl SessionStore {
             return Self::default();
         };
 
-        let (devices, next) = restore(crate::settings::pairing(app));
+        let (mut devices, next) = restore(crate::settings::pairing(app));
+        // A device whose cookie has aged out can never get in again — the cookie
+        // is never re-issued — but a row on the list still raised the gateway on
+        // `0.0.0.0` at every launch, and sat on the card looking paired. `next`
+        // was taken from every row first, so no id comes back.
+        let listed = devices.len();
+        devices.retain(|device| !expired(device.since));
+        let pruned = devices.len() != listed;
 
-        Self {
+        let store = Self {
             inner: Mutex::new(Inner {
                 secret,
                 pairs: Vec::new(),
@@ -252,7 +259,11 @@ impl SessionStore {
             save: Some(app.clone()),
             revoked: Default::default(),
             saving: Mutex::new(()),
+        };
+        if pruned {
+            store.remember();
         }
+        store
     }
 
     /// Write the device list down, if this store has anywhere to write it.
@@ -402,9 +413,18 @@ impl SessionStore {
         (age <= SESSION_TTL.as_secs()).then(|| device.clone())
     }
 
-    /// Who is on the card, newest last.
+    /// Who is on the card, newest last. Without the ones that have aged out
+    /// since launch, which [`verify`](Self::verify) already turns away; the
+    /// next launch takes them off the list for good. See [`Self::persisted`].
     pub fn devices(&self) -> Vec<Device> {
-        self.inner.lock().unwrap().devices.clone()
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|device| !expired(device.since))
+            .cloned()
+            .collect()
     }
 
     /// Kick one device. Its cookie stops verifying on the next request.
@@ -523,6 +543,12 @@ fn store_secret(path: &Path, key: &[u8; 32]) -> std::io::Result<()> {
     }
 
     std::io::Write::write_all(&mut options.open(path)?, b64(key).as_bytes())
+}
+
+/// Whether a device paired at `since` is past [`SESSION_TTL`]: its cookie was
+/// signed with that time, and is never signed again.
+fn expired(since: u64) -> bool {
+    epoch_secs(SystemTime::now()).saturating_sub(since) > SESSION_TTL.as_secs()
 }
 
 /// The device list out of `desktop.json`, and the counter to carry on from.
