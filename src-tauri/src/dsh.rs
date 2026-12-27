@@ -1450,8 +1450,8 @@ fn hint(message: &str) -> Option<&'static str> {
         ))
     } else if has(&["EPERM", "EBUSY"]) {
         Some(t!(
-            "文件被占用或被拦截。常见原因是杀毒软件正在扫描刚下载的文件，或者还有一个 dsh / node 在运行。关掉它们，或暂时放行本应用后再试。",
-            "A file was locked or blocked, usually by antivirus scanning what was just downloaded, or by a dsh or node still running. Close them, or let this app through, and try again."
+            "文件正被占用：通常还有一个 dsh 在运行，包括另一个终端里的 dsh web，以及它拉起、运行时占着安装目录的 dsh-cua-windows。完全关掉它们再试；杀毒软件拦截是少数情况。",
+            "A file is in use: a dsh is usually still running -- including a dsh web in another terminal, and the dsh-cua-windows helper it keeps running out of the install tree. Close them and try again; antivirus blocking is the rarer case."
         ))
     } else if has(&["EACCES"]) {
         Some(t!(

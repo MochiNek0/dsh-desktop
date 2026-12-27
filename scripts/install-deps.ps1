@@ -977,6 +977,15 @@ $script:NpmSaid = ''
 # have the package at all, which is exactly what another registry can fix.
 $ResolutionErrors = @('ETARGET', 'ERESOLVE')
 
+# The `code` values that never reach the registry at all: the tree npm has to
+# replace, or the disk under it, said no. Every registry installs into that
+# same tree, so the next attempt re-runs the same failing rename -- which is
+# how four EBUSY attempts against four different mirrors ended up looking
+# like four bad mirrors. Observed here: npm moving
+# `dsh-cua-windows\native\bin\win-x64` aside while a `dsh web` still runs
+# out of it. `ENOSPC` and `EROFS` are the same kind of answer from the disk.
+$LocalErrors = @('EBUSY', 'EPERM', 'EACCES', 'ENOSPC', 'EROFS')
+
 # One `npm install -g`, from one registry, into `$Prefix` when one is given and
 # npm's own default when it is not. npm's http log is read as it goes: every
 # tarball that comes back moves the bar, which is the only progress signal npm
@@ -1078,6 +1087,14 @@ function Install-Package([string] $Exe, [string] $Cli, [string] $Spec, [string] 
             Say "npm 拒绝了这次安装（$($script:NpmCode)），换一个源也是同样的结果，不再重试。"
             return $false
         }
+        # The files are in use, or the disk will not take them. The next
+        # source installs into the same tree and fails on the same rename --
+        # and it also resets `$script:NpmCode` first, which is how the lock
+        # came out reported as "the network or a proxy". Stop here instead.
+        if ($LocalErrors -contains $script:NpmCode) {
+            Say "这次失败是本机文件被占用或不可写（$($script:NpmCode)），换一个源也是同样的结果，不再重试。"
+            return $false
+        }
         Say "从 $($source.Label) 安装失败，换下一个源重试。"
     }
     return $false
@@ -1119,6 +1136,28 @@ function Install-Pnpm([string] $Exe, [string] $Cli, [string] $Prefix) {
     }
 }
 
+# The processes that keep the install tree busy, named for the message below.
+#
+# A `dsh-cua-windows` helper is the thing observed to hold the tree: the
+# shared server it starts runs with its working directory *inside*
+# `native\bin\win-x64`, and on Windows a directory that is a running process's
+# working directory cannot be renamed -- which is the rename npm does when it
+# moves the installed package aside. The helper sits under the prefix of the
+# dsh that started it, so this also names the helper of a `dsh web` started
+# outside this app, a holder the app cannot stop on its own.
+#
+# Best effort by design: an empty list only costs the message its PID hint.
+function Find-LockHolders([string] $Prefix) {
+    if (-not $Prefix) { return @() }
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name='dsh-cua-windows.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase) } |
+            ForEach-Object { "dsh-cua-windows.exe($($_.ProcessId))" })
+    } catch {
+        return @()
+    }
+}
+
 # What to tell the user when `Install-Package` gave up, given what it was trying
 # to do -- `$Whose`, a finished sentence.
 #
@@ -1129,7 +1168,7 @@ function Install-Pnpm([string] $Exe, [string] $Cli, [string] $Prefix) {
 #
 # One line and no newlines in it: this ends up behind `::error ` on a single
 # line of the script's output, which is how `run` in `dsh.rs` reads it back.
-function Install-Failure([string] $Whose) {
+function Install-Failure([string] $Whose, [string] $Prefix = '') {
     if (-not $script:NpmCode) {
         return (T "$Whose 已尝试默认源和 npmmirror、腾讯云、华为云三个镜像，都没有成功，通常是网络或代理的问题。" "$Whose The default registry and the npmmirror, Tencent Cloud and Huawei Cloud mirrors were all tried and none worked, which is usually the network or a proxy.")
     }
@@ -1138,6 +1177,19 @@ function Install-Failure([string] $Whose) {
     if (-not $said) { $said = (T '（npm 没有说明原因）' '(npm gave no reason)') }
     if ($ResolutionErrors -contains $script:NpmCode) {
         return (T "$Whose npm 报错 $($script:NpmCode)：$said 源是通的，装不上的是这个版本本身，换源或改代理都没有用。" "$Whose npm failed with $($script:NpmCode): $said The registry answered; it is this version itself that cannot be installed, so another source or proxy will not help.")
+    }
+    # A local failure, named as one. Left alone it read as a registry that
+    # would not serve the package, which sends the user at mirrors and proxies
+    # while the real answer is a dsh still running out of the tree being
+    # replaced. The helper is worth naming: it is the usual holder, and the one
+    # a `dsh web` this app did not start leaves behind.
+    if ($LocalErrors -contains $script:NpmCode) {
+        $holders = Find-LockHolders $Prefix
+        $who = ''
+        if ($holders.Count -gt 0) {
+            $who = (T " 占用它的是：$($holders -join '、')。" " Holding it: $($holders -join ', ').")
+        }
+        return (T "$Whose npm 报错 $($script:NpmCode)：$said 这是本机文件被占用或被拒绝写入，不是网络或下载源的问题；完全退出正在运行的 DSH（包括另一个终端里的 dsh web）后重试就行，换源和改代理都不会有用。$who" "$Whose npm failed with $($script:NpmCode): $said This is a local file lock or a refused write, not the network or the download source; quit the running DSH (including a dsh web in another terminal) and retry -- another source or a proxy cannot help.$who")
     }
     return (T "$Whose npm 报错 $($script:NpmCode)：$said" "$Whose npm failed with $($script:NpmCode): $said")
 }
@@ -1351,7 +1403,7 @@ function Update-All {
 
     Step (T '正在更新 dsh…' 'Updating dsh…') 0
     if (-not (Install-Package $node $cli "$Package@$Tag" $prefix 0 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 更新失败。' 'Updating dsh failed.'))
+        Fail (Install-Failure (T 'dsh 更新失败。' 'Updating dsh failed.') $prefix)
     }
     Step (T 'dsh 更新完成。' 'dsh updated.') 100
 }
@@ -1786,7 +1838,7 @@ function Install-DshInto {
 
     Step (T '正在下载 dsh，约 185 MB，请耐心等待…' 'Downloading dsh, about 185 MB. This takes a while…') 0
     if (-not (Install-Package $NodeExe $cli "$Package@$Tag" $prefix 0 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.'))
+        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.') $prefix)
     }
 
     Remove-Path ([string]$state['pathEntry'])
@@ -1830,7 +1882,7 @@ function Install-NodeAndDsh {
     $prefix = Get-ManagedPrefix $node
     Step (T '正在下载 dsh，约 185 MB，请耐心等待…' 'Downloading dsh, about 185 MB. This takes a while…') 36
     if (-not (Install-Package $node $cli "$Package@$Tag" $prefix 36 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.'))
+        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.') $prefix)
     }
 
     $state['dsh'] = 'managed'
