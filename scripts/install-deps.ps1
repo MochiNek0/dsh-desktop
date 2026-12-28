@@ -961,8 +961,13 @@ function Get-Registry([string] $Exe, [string] $Cli) {
 # line of detail printed under it. Script scope for the same reason
 # `$script:fetched` has it -- the handler that fills them runs inside a pipeline
 # and has nowhere else to put an answer.
+#
+# A failed system call also comes with which one it was and the path it was on,
+# each on a line of its own ahead of that detail.
 $script:NpmCode = ''
 $script:NpmSaid = ''
+$script:NpmSyscall = ''
+$script:NpmPath = ''
 
 # The `code` values that mean npm reached the registry, read what it serves and
 # refused it: a version range nothing published satisfies, a dependency graph
@@ -976,6 +981,30 @@ $script:NpmSaid = ''
 # `E404` is deliberately not on the list: that one says this registry does not
 # have the package at all, which is exactly what another registry can fix.
 $ResolutionErrors = @('ETARGET', 'ERESOLVE')
+
+# The `code` values that never reach the registry at all: the tree npm has to
+# replace, or the disk under it, said no. Every registry installs into that
+# same tree, so the next attempt re-runs the same failing rename -- which is
+# how four EBUSY attempts against four different mirrors ended up looking
+# like four bad mirrors. Observed here: npm moving
+# `dsh-cua-windows\native\bin\win-x64` aside while a `dsh web` still runs
+# out of it. `ENOSPC` and `EROFS` are the same kind of answer from the disk.
+#
+# All this list decides is that another source is no use. What to do about it
+# differs from one code to the next; see `Install-Failure`, and `hint` in
+# `dsh.rs`. Ask through `Test-LocalFailure`, which knows the exception.
+$LocalErrors = @('EBUSY', 'EPERM', 'EACCES', 'ENOSPC', 'EROFS')
+
+# Whether npm was refused a connection rather than a file. A firewall on Windows
+# answers `connect EACCES`, the same code a protected directory gives, and that
+# one is about the network: another source may well get through.
+function Test-ConnectRefused {
+    return ($LocalErrors -contains $script:NpmCode) -and ($script:NpmSyscall -eq 'connect')
+}
+
+function Test-LocalFailure {
+    return ($LocalErrors -contains $script:NpmCode) -and -not (Test-ConnectRefused)
+}
 
 # One `npm install -g`, from one registry, into `$Prefix` when one is given and
 # npm's own default when it is not. npm's http log is read as it goes: every
@@ -996,6 +1025,8 @@ function Invoke-NpmInstall([string] $Exe, [string] $Cli, [string] $Spec, [string
     $script:written = 0
     $script:NpmCode = ''
     $script:NpmSaid = ''
+    $script:NpmSyscall = ''
+    $script:NpmPath = ''
 
     # Where the package's files land, and how many to expect there: as many as
     # the dsh this replaces, or `$FileCount` if that is more. Guessing high
@@ -1039,6 +1070,11 @@ function Invoke-NpmInstall([string] $Exe, [string] $Cli, [string] $Spec, [string
                     # npm 10.6 and up spell it `npm error`; everything older
                     # `npm ERR!`. The npm running this is the user's, so both.
                     if (-not $script:NpmCode) { $script:NpmCode = $Matches[1] }
+                } elseif ($line -match '^npm (?:error|ERR!) (syscall|path|dest|errno) (.+)$') {
+                    # Kept apart from the detail below, which they come before:
+                    # taken for it, they left the user reading "syscall rename".
+                    if ($Matches[1] -eq 'syscall' -and -not $script:NpmSyscall) { $script:NpmSyscall = $Matches[2].Trim() }
+                    if ($Matches[1] -eq 'path' -and -not $script:NpmPath) { $script:NpmPath = $Matches[2].Trim() }
                 } elseif ((-not $script:NpmSaid) -and ($line -match '^npm (?:error|ERR!) (.+)$')) {
                     # The first line under the code, which is the one that names
                     # what npm could not find.
@@ -1066,7 +1102,17 @@ function Invoke-NpmInstall([string] $Exe, [string] $Cli, [string] $Spec, [string
 # worth telling the user.
 function Install-Package([string] $Exe, [string] $Cli, [string] $Spec, [string] $Prefix, [double] $From, [double] $To) {
     foreach ($source in (Sort-Registries $Exe $Cli $From)) {
-        if (Invoke-NpmInstall $Exe $Cli $Spec $Prefix $source $From $To) {
+        $installed = Invoke-NpmInstall $Exe $Cli $Spec $Prefix $source $From $To
+        # An antivirus reading what was just written holds a file for seconds,
+        # so a lock gets one more go. Not with a helper holding the tree: that
+        # one is not going to let go by itself.
+        if ((-not $installed) -and (@('EBUSY', 'EPERM') -contains $script:NpmCode) -and
+            (Test-LocalFailure) -and -not (Find-LockHolders $Prefix)) {
+            Say "文件可能只是暂时被占用（$($script:NpmCode)），$LockRetrySeconds 秒后用同一个源再试一次。"
+            Start-Sleep -Seconds $LockRetrySeconds
+            $installed = Invoke-NpmInstall $Exe $Cli $Spec $Prefix $source $From $To
+        }
+        if ($installed) {
             Say "dsh 安装完成（$($source.Label)）。"
             $script:Winner = $source
             return $true
@@ -1078,10 +1124,21 @@ function Install-Package([string] $Exe, [string] $Cli, [string] $Spec, [string] 
             Say "npm 拒绝了这次安装（$($script:NpmCode)），换一个源也是同样的结果，不再重试。"
             return $false
         }
+        # The files are in use, or the disk will not take them. The next
+        # source installs into the same tree and fails on the same rename --
+        # and it also resets `$script:NpmCode` first, which is how the lock
+        # came out reported as "the network or a proxy". Stop here instead.
+        if (Test-LocalFailure) {
+            Say "这次失败是本机文件被占用或不可写（$($script:NpmCode)），换一个源也是同样的结果，不再重试。"
+            return $false
+        }
         Say "从 $($source.Label) 安装失败，换下一个源重试。"
     }
     return $false
 }
+
+# How long `Install-Package` gives a lock to clear before its one retry.
+$LockRetrySeconds = 3
 
 # The source `Install-Package` last succeeded with, for `Install-Pnpm` to reuse.
 $script:Winner = $null
@@ -1119,6 +1176,38 @@ function Install-Pnpm([string] $Exe, [string] $Cli, [string] $Prefix) {
     }
 }
 
+# The processes that keep the install tree busy, named for the message below.
+#
+# A `dsh-cua-windows` helper is the thing observed to hold the tree: the
+# shared server it starts runs with its working directory *inside*
+# `native\bin\win-x64`, and on Windows a directory that is a running process's
+# working directory cannot be renamed -- which is the rename npm does when it
+# moves the installed package aside. The helper sits under the prefix of the
+# dsh that started it, so this also names the helper of a `dsh web` started
+# outside this app, a holder the app cannot stop on its own.
+#
+# Best effort by design: an empty list only costs the message its PID hint.
+function Find-LockHolders([string] $Prefix) {
+    if (-not $Prefix) { return @() }
+    # nvm-windows' prefix is a link to the version in use, and Node starts the
+    # helper by its real path, so both are looked under. With the separator on
+    # the end, or `C:\npm` would claim what runs out of `C:\npm-other`.
+    $roots = @($Prefix)
+    $item = Get-Item -LiteralPath $Prefix -ErrorAction SilentlyContinue
+    if ($item -and $item.Target) { $roots += @($item.Target) }
+    $roots = @($roots | ForEach-Object { $_.Replace('/', '\').TrimEnd('\') + '\' })
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name='dsh-cua-windows.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $exe = $_.ExecutablePath
+                $exe -and ($roots | Where-Object { $exe.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })
+            } |
+            ForEach-Object { "dsh-cua-windows.exe($($_.ProcessId))" })
+    } catch {
+        return @()
+    }
+}
+
 # What to tell the user when `Install-Package` gave up, given what it was trying
 # to do -- `$Whose`, a finished sentence.
 #
@@ -1129,7 +1218,7 @@ function Install-Pnpm([string] $Exe, [string] $Cli, [string] $Prefix) {
 #
 # One line and no newlines in it: this ends up behind `::error ` on a single
 # line of the script's output, which is how `run` in `dsh.rs` reads it back.
-function Install-Failure([string] $Whose) {
+function Install-Failure([string] $Whose, [string] $Prefix = '') {
     if (-not $script:NpmCode) {
         return (T "$Whose 已尝试默认源和 npmmirror、腾讯云、华为云三个镜像，都没有成功，通常是网络或代理的问题。" "$Whose The default registry and the npmmirror, Tencent Cloud and Huawei Cloud mirrors were all tried and none worked, which is usually the network or a proxy.")
     }
@@ -1138,6 +1227,36 @@ function Install-Failure([string] $Whose) {
     if (-not $said) { $said = (T '（npm 没有说明原因）' '(npm gave no reason)') }
     if ($ResolutionErrors -contains $script:NpmCode) {
         return (T "$Whose npm 报错 $($script:NpmCode)：$said 源是通的，装不上的是这个版本本身，换源或改代理都没有用。" "$Whose npm failed with $($script:NpmCode): $said The registry answered; it is this version itself that cannot be installed, so another source or proxy will not help.")
+    }
+    # Refused a connection, by a firewall as a rule. In npm's words, which is
+    # also what `hint` in `dsh.rs` tells this from a protected directory by.
+    if (Test-ConnectRefused) {
+        return (T "$Whose npm 报错：connect $($script:NpmCode)，连接被系统或防火墙拒绝了，几个源都试过。" "$Whose npm failed with: connect $($script:NpmCode). The connection was refused by the system or a firewall, for every source tried.")
+    }
+    # A local failure, named as one. Left alone it read as a registry that
+    # would not serve the package, which sends the user at mirrors and proxies
+    # while the answer is on this machine.
+    #
+    # Only what happened: what to do about it is `hint`'s, in `dsh.rs`, which
+    # puts it under this in the same dialog, and the two saying it separately
+    # is how they come to disagree. The helper is worth naming here, being the
+    # usual holder and the one a `dsh web` this app did not start leaves behind.
+    if (Test-LocalFailure) {
+        $what = $said
+        if ($script:NpmPath) { $what = "$($script:NpmSyscall) $($script:NpmPath)".Trim() }
+        $holders = @(Find-LockHolders $Prefix)
+        if ($script:NpmCode -eq 'ENOSPC') {
+            $why = (T '磁盘空间不足。' 'The disk is full.')
+        } elseif ($script:NpmCode -eq 'EROFS') {
+            $why = (T '安装目录所在的磁盘是只读的。' 'The disk the install directory is on is read-only.')
+        } elseif ($holders.Count -gt 0) {
+            $why = (T "安装目录正被占用，占用它的是：$($holders -join '、')。" "The install directory is in use by $($holders -join ', ').")
+        } elseif ($script:NpmCode -eq 'EBUSY') {
+            $why = (T '安装目录里的文件正被占用。' 'A file in the install directory is in use.')
+        } else {
+            $why = (T '系统拒绝了对安装目录的改动。' 'The system refused a change to the install directory.')
+        }
+        return (T "$Whose npm 报错 $($script:NpmCode)：$what。$why 这是本机的问题，换源没有用。" "$Whose npm failed with $($script:NpmCode): $what. $why This is on this machine, so another source will not help.")
     }
     return (T "$Whose npm 报错 $($script:NpmCode)：$said" "$Whose npm failed with $($script:NpmCode): $said")
 }
@@ -1351,7 +1470,7 @@ function Update-All {
 
     Step (T '正在更新 dsh…' 'Updating dsh…') 0
     if (-not (Install-Package $node $cli "$Package@$Tag" $prefix 0 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 更新失败。' 'Updating dsh failed.'))
+        Fail (Install-Failure (T 'dsh 更新失败。' 'Updating dsh failed.') $prefix)
     }
     Step (T 'dsh 更新完成。' 'dsh updated.') 100
 }
@@ -1786,7 +1905,7 @@ function Install-DshInto {
 
     Step (T '正在下载 dsh，约 185 MB，请耐心等待…' 'Downloading dsh, about 185 MB. This takes a while…') 0
     if (-not (Install-Package $NodeExe $cli "$Package@$Tag" $prefix 0 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.'))
+        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.') $prefix)
     }
 
     Remove-Path ([string]$state['pathEntry'])
@@ -1830,7 +1949,7 @@ function Install-NodeAndDsh {
     $prefix = Get-ManagedPrefix $node
     Step (T '正在下载 dsh，约 185 MB，请耐心等待…' 'Downloading dsh, about 185 MB. This takes a while…') 36
     if (-not (Install-Package $node $cli "$Package@$Tag" $prefix 36 $ProgressCeiling)) {
-        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.'))
+        Fail (Install-Failure (T 'dsh 下载失败。' 'Downloading dsh failed.') $prefix)
     }
 
     $state['dsh'] = 'managed'
