@@ -1326,7 +1326,7 @@ pub(crate) fn run(app: &AppHandle, args: &[&OsStr], report: &Report) -> Result<b
         let failure = failure
             .unwrap_or_else(|| t!("脚本退出码 {}", "the script exited with {}", status));
         logged(&log, &format!("-- failed: {failure}"));
-        Err(match hint(&failure) {
+        Err(match hint(&failure, cfg!(windows)) {
             Some(hint) => format!("{failure}\n\n{hint}"),
             None => failure,
         })
@@ -1440,7 +1440,10 @@ pub fn open_logs(app: &AppHandle) {
 /// `None` for everything else: the message already says what npm said, and a
 /// guess added to it is the kind of wrong that sends someone into their proxy
 /// settings for an afternoon.
-fn hint(message: &str) -> Option<&'static str> {
+///
+/// `windows` for the locks only it has: a directory a running process sits in
+/// cannot be renamed there, and `dsh-cua-windows` is what sits in it.
+fn hint(message: &str, windows: bool) -> Option<&'static str> {
     let has = |codes: &[&str]| codes.iter().any(|code| message.contains(code));
 
     if has(&["ENOSPC"]) {
@@ -1448,10 +1451,28 @@ fn hint(message: &str) -> Option<&'static str> {
             "磁盘空间不足。清理出至少 1 GB 空间后再试。",
             "The disk is full. Free up at least 1 GB and try again."
         ))
+    } else if has(&["connect EACCES", "connect EPERM"]) {
+        // Ahead of the same codes about files, which these are not.
+        Some(t!(
+            "连接被拦截了，通常是防火墙或安全软件。允许 Node 和本应用联网，或换一个网络后再试。",
+            "The connection was blocked, usually by a firewall or security software. Allow Node and this app through, or try another network."
+        ))
+    } else if windows && has(&["EBUSY", "dsh-cua-windows.exe("]) {
+        // The second is the script having found who holds the tree, which
+        // settles what an EPERM or an EACCES leaves open.
+        Some(t!(
+            "通常是还有一个 dsh 在运行，包括另一个终端里的 dsh web，以及它拉起、占着安装目录的 dsh-cua-windows。完全退出它们再试；都关了还不行，可能是杀毒软件正在扫描，过一会儿再试。",
+            "A dsh is usually still running, including a dsh web in another terminal and the dsh-cua-windows helper it keeps in the install directory. Quit them all and try again; if that does not help, antivirus may be scanning the files, so try again a little later."
+        ))
+    } else if windows && has(&["EPERM"]) {
+        Some(t!(
+            "可能是文件被占用，也可能是没有写入权限。先完全退出其他正在运行的 dsh（包括终端里的 dsh web）再试；如果 npm 的全局目录在 Program Files 这类只有管理员能写的地方，换成「安装新的 Node」，它装在应用自己的目录里。",
+            "Either a file is in use or there is no permission to write. First quit any other dsh that is running, including a dsh web in a terminal, and try again; if npm's global directory is somewhere only administrators can write, such as Program Files, use \"Install a fresh Node\" instead, which goes into the app's own directory."
+        ))
     } else if has(&["EPERM", "EBUSY"]) {
         Some(t!(
-            "文件正被占用：通常还有一个 dsh 在运行，包括另一个终端里的 dsh web，以及它拉起、运行时占着安装目录的 dsh-cua-windows。完全关掉它们再试；杀毒软件拦截是少数情况。",
-            "A file is in use: a dsh is usually still running -- including a dsh web in another terminal, and the dsh-cua-windows helper it keeps running out of the install tree. Close them and try again; antivirus blocking is the rarer case."
+            "文件被占用或被拦截。常见原因是杀毒软件正在扫描刚下载的文件，或者还有一个 dsh / node 在运行。关掉它们，或暂时放行本应用后再试。",
+            "A file was locked or blocked, usually by antivirus scanning what was just downloaded, or by a dsh or node still running. Close them, or let this app through, and try again."
         ))
     } else if has(&["EACCES"]) {
         Some(t!(
@@ -3456,11 +3477,45 @@ mod tests {
             "EINTEGRITY",
         ] {
             let message = format!("dsh 下载失败。 npm 报错 {code}：something");
-            assert!(super::hint(&message).is_some(), "no hint for {code}");
+            for windows in [true, false] {
+                assert!(super::hint(&message, windows).is_some(), "no hint for {code}");
+            }
         }
 
-        assert!(super::hint("dsh 下载失败。 npm 报错 ETARGET：No matching version").is_none());
-        assert!(super::hint("脚本退出码 1").is_none());
+        let refused = "dsh 下载失败。 npm 报错 ETARGET：No matching version";
+        assert!(super::hint(refused, true).is_none());
+        assert!(super::hint("脚本退出码 1", true).is_none());
+    }
+
+    /// The codes a local failure comes with mean different things, and each has
+    /// to be answered as itself: quitting dsh frees no disk space and grants no
+    /// permission.
+    #[test]
+    fn a_local_failure_is_answered_as_what_it_is() {
+        // Either language: which one `t!` answers in is the machine's.
+        let says = |message: &str, windows, words: [&str; 2]| {
+            let hint = super::hint(message, windows).expect("a hint");
+            words.iter().any(|word| hint.contains(word))
+        };
+        let helper = "dsh-cua-windows";
+        let permission = ["没有写入权限", "o permission to write"];
+
+        assert!(says("npm 报错 EBUSY：rename C:\\x", true, [helper; 2]));
+        assert!(says("npm 报错 EPERM：rename C:\\x", true, permission));
+        assert!(says("npm 报错 EACCES：mkdir C:\\x", true, permission));
+        assert!(!says("npm 报错 EACCES：mkdir C:\\x", true, [helper; 2]));
+        // Whoever holds it having been found outranks what the code suggests.
+        let held = "npm 报错 EACCES：rename C:\\x。占用它的是：dsh-cua-windows.exe(42)。";
+        assert!(says(held, true, [helper; 2]));
+        // A connection turned away, which shares a code with a directory.
+        let blocked = "npm 报错：connect EACCES，连接被系统或防火墙拒绝了";
+        assert!(says(blocked, true, ["防火墙", "firewall"]));
+        assert!(!says(blocked, true, permission));
+
+        // Not a helper, or a lock, that any other platform has.
+        for code in ["EBUSY", "EPERM", "EACCES"] {
+            assert!(!says(&format!("npm 报错 {code}：x"), false, [helper; 2]));
+        }
     }
 
     /// The mirrors every Chinese tutorial hands out are not asked about, however
