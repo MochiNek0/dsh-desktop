@@ -34,6 +34,7 @@
 //! one method, so that a fourth tunnel joins the guard by answering it rather
 //! than by being added to a list somewhere.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use http::HeaderMap;
@@ -527,7 +528,8 @@ pub fn addresses() -> Vec<Ipv4Addr> {
 /// at all is out ([`reachable`]). Of the rest, a real card beats a virtual one
 /// ([`rank`] over [`VIRTUAL`]) — Docker, WSL and VMware all sit on private
 /// addresses that look exactly like a home network from here. The routing
-/// table breaks the tie *within* each of those two groups, and only there.
+/// table breaks the tie *within* each of those two groups, and only there; a
+/// default gateway breaks what is left.
 ///
 /// That ordering is the wrong way round from what it looks like it should be,
 /// and the reason is that the question here is not "which card does this
@@ -538,28 +540,155 @@ pub fn addresses() -> Vec<Ipv4Addr> {
 /// machine's proxy core. Asking the routing table there returns an address the
 /// QR code must never carry, which is exactly the bug this ordering fixes.
 ///
-/// What it costs is the tie it used to break. On a machine whose route is
-/// hijacked, every physical card ranks the same, and [`Iterator::max_by_key`]
-/// yields the last of them — so a laptop with Wi-Fi and a dock both up
-/// publishes whichever one `if_addrs` happens to enumerate second. Both are
-/// normally on the same network and both normally work; when that stops being
-/// true this is the line to come back to.
+/// What it costs is the tie it used to break: on a machine whose route is
+/// hijacked, every physical card ranks the same. So a card with a default
+/// gateway beats one without. A home network has a router on it; a host-only
+/// network has nothing but this machine, and VirtualBox's is called `以太网 3`
+/// like any real card (#20).
+///
+/// Two cards that tie even then — a laptop with Wi-Fi and a dock both up — go
+/// to whichever `if_addrs` enumerates second. Both are normally on the same
+/// network and both normally work.
 pub fn best_address() -> Option<Ipv4Addr> {
-    let Ok(interfaces) = if_addrs::get_if_addrs() else {
-        return None;
-    };
-    let routed = routed_address();
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    let adapters = adapters();
 
-    interfaces
+    let cards = interfaces
         .into_iter()
         .filter_map(|interface| match interface.addr.ip() {
-            IpAddr::V4(address) if reachable(address) => {
-                Some((rank(&interface.name, Some(address) == routed), address))
+            IpAddr::V4(address) => {
+                #[cfg(windows)]
+                let id = &interface.adapter_name;
+                #[cfg(not(windows))]
+                let id = &interface.name;
+                let adapter = adapters.get(id).cloned().unwrap_or_default();
+                Some(Card {
+                    label: format!("{} {}", interface.name, adapter.description),
+                    address,
+                    gateway: adapter.gateway,
+                })
             }
-            _ => None,
+            IpAddr::V6(_) => None,
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, address)| address)
+        .collect();
+    choose(cards, routed_address())
+}
+
+/// One IPv4 address and what is known about the card holding it.
+struct Card {
+    /// The name and the description together, for [`is_virtual`] to search.
+    label: String,
+    address: Ipv4Addr,
+    gateway: bool,
+}
+
+/// [`best_address`] without the machine: pure, so a test can hold it.
+fn choose(cards: Vec<Card>, routed: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    cards
+        .into_iter()
+        .filter(|card| reachable(card.address))
+        .max_by_key(|card| {
+            (
+                rank(&card.label, Some(card.address) == routed),
+                card.gateway,
+            )
+        })
+        .map(|card| card.address)
+}
+
+/// What `if_addrs` does not say about a card.
+#[derive(Clone, Debug, Default)]
+struct Adapter {
+    /// The driver's own name for it, `VirtualBox Host-Only Ethernet Adapter`,
+    /// which stays put when the friendly name is `以太网 3`.
+    description: String,
+    /// Whether it has an IPv4 default gateway.
+    gateway: bool,
+}
+
+/// Every card's [`Adapter`], by the GUID `if_addrs` calls `adapter_name`.
+///
+/// Best effort: empty when Windows will not say, which leaves
+/// [`best_address`] with the friendly name and the routing table.
+#[cfg(windows)]
+fn adapters() -> HashMap<String, Adapter> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut found = HashMap::new();
+    let mut size: u32 = 16 * 1024;
+    // The size needed comes back with the refusal, and can grow again before
+    // the next call if a card appears in between; hence more than one retry.
+    for _ in 0..4 {
+        // `u64`s, because the structs written into it are 8-byte aligned.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `first` is aligned and has at least `size` writable bytes.
+        let code = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                GAA_FLAG_INCLUDE_GATEWAYS
+                    | GAA_FLAG_SKIP_ANYCAST
+                    | GAA_FLAG_SKIP_MULTICAST
+                    | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(),
+                first,
+                &mut size,
+            )
+        };
+        if code == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if code != ERROR_SUCCESS {
+            break;
+        }
+
+        let mut next = first.cast_const();
+        // SAFETY: on success the buffer holds a null-terminated list, whose
+        // strings are null-terminated and live in the same buffer.
+        while let Some(adapter) = unsafe { next.as_ref() } {
+            next = adapter.Next;
+            if adapter.AdapterName.is_null() {
+                continue;
+            }
+            let id = unsafe { std::ffi::CStr::from_ptr(adapter.AdapterName.cast()) };
+            found.insert(
+                id.to_string_lossy().into_owned(),
+                Adapter {
+                    description: unsafe { wide(adapter.Description) },
+                    gateway: !adapter.FirstGatewayAddress.is_null(),
+                },
+            );
+        }
+        break;
+    }
+    found
+}
+
+/// Nothing: elsewhere the interface name (`vboxnet0`, `docker0`) is the
+/// driver's own and there is no second one to read.
+#[cfg(not(windows))]
+fn adapters() -> HashMap<String, Adapter> {
+    HashMap::new()
+}
+
+/// # Safety
+///
+/// `text` is null or points at a null-terminated UTF-16 string.
+#[cfg(windows)]
+unsafe fn wide(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
 }
 
 /// Whether an address is one another machine on the network could open a
@@ -612,8 +741,9 @@ fn rank(name: &str, routed: bool) -> u32 {
 /// Matched as substrings against the friendly name, which on Windows is what
 /// the Network Connections list shows — `vEthernet (WSL)`, `VMware Network
 /// Adapter VMnet8`, `Hyper-V Virtual Ethernet Adapter`. Every one of them holds
-/// a private address indistinguishable from a home network's, so the name is
-/// the only thing there is to go on.
+/// a private address indistinguishable from a home network's. The driver's
+/// description is searched along with it, for the cards Windows names
+/// `以太网 3` ([`Adapter::description`]).
 ///
 /// Tailscale is on the list for Phase 1 only, and for the QR code only: its
 /// `100.x` address is perfectly reachable, but not by a phone that has not
@@ -709,6 +839,71 @@ mod tests {
                 "{name} is a real card"
             );
         }
+    }
+
+    fn card(label: &str, address: [u8; 4], gateway: bool) -> Card {
+        Card {
+            label: label.into(),
+            address: address.into(),
+            gateway,
+        }
+    }
+
+    /// The machine in #20: a TUN proxy holds the route on an address no phone
+    /// can use, and VirtualBox's card is named like a real one. Either clue is
+    /// enough without the other, in whichever order the cards are listed.
+    #[test]
+    fn a_host_only_card_loses_to_the_one_with_a_router() {
+        let routed = Some(Ipv4Addr::new(198, 18, 0, 1));
+        let lan = Ipv4Addr::new(192, 168, 31, 210);
+        for (host_only, gateway) in [
+            ("以太网 3", true),
+            ("以太网 3 VirtualBox Host-Only Ethernet Adapter", false),
+        ] {
+            let cards = || {
+                vec![
+                    card("以太网 Realtek Gaming 2.5GbE", [192, 168, 31, 210], gateway),
+                    card("Bettbox Meta Tunnel", [198, 18, 0, 1], true),
+                    card(host_only, [192, 168, 56, 1], false),
+                ]
+            };
+            assert_eq!(choose(cards(), routed), Some(lan), "{host_only}");
+            let reversed = cards().into_iter().rev().collect();
+            assert_eq!(choose(reversed, routed), Some(lan), "{host_only} first");
+        }
+    }
+
+    /// A gateway only breaks ties: a VPN's card may well have one.
+    #[test]
+    fn a_gateway_does_not_outrank_a_real_or_routed_card() {
+        let wifi = Ipv4Addr::new(192, 168, 1, 9);
+        let vpn = || card("Corp VPN", [10, 8, 0, 2], true);
+        let cards = vec![card("Wi-Fi", wifi.octets(), false), vpn()];
+        assert_eq!(choose(cards, None), Some(wifi));
+
+        let dock = card("Ethernet", [192, 168, 2, 9], true);
+        let cards = vec![card("Wi-Fi", wifi.octets(), false), dock];
+        assert_eq!(choose(cards, Some(wifi)), Some(wifi));
+    }
+
+    /// The two enumerations have to agree on what a card is called, or every
+    /// lookup misses and the fix is silently gone.
+    #[cfg(windows)]
+    #[test]
+    fn every_ipv4_card_is_described() {
+        let adapters = adapters();
+        for interface in if_addrs::get_if_addrs().unwrap() {
+            if interface.addr.ip().is_ipv4() {
+                let adapter = adapters.get(&interface.adapter_name);
+                println!("{} {:?} {adapter:?}", interface.name, interface.addr.ip());
+                assert!(
+                    adapter.is_some_and(|one| !one.description.is_empty()),
+                    "{} has no description",
+                    interface.name
+                );
+            }
+        }
+        println!("best: {:?}", best_address());
     }
 
     /// The names are matched case-insensitively and as substrings, because what
