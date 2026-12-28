@@ -59,6 +59,9 @@ pub struct View {
     pub channel: super::TunnelType,
     /// What the Cloudflare panel needs, on the channels that have one.
     pub setup: Option<Setup>,
+    /// The network cards to pick an address from, on the local network of a
+    /// machine that has several.
+    pub networks: Option<Networks>,
     /// The hostname this machine is answering on from the public internet,
     /// while it is answering on one. Drawn as a standing warning with the way
     /// to switch it off beside it.
@@ -89,6 +92,17 @@ pub struct Setup {
     pub origin: Option<String>,
 }
 
+/// The network card picker. See [`crate::remote::network`].
+pub struct Networks {
+    pub list: Vec<super::tunnel::Network>,
+    /// What the automatic choice comes to right now.
+    pub automatic: Option<std::net::Ipv4Addr>,
+    /// The picked card's id. `None` is automatic.
+    pub chosen: Option<String>,
+    /// A card was picked and is not there, so the automatic choice stands in.
+    pub missing: bool,
+}
+
 /// Put the card up, or update the one already up.
 pub fn show(app: &AppHandle, view: &View) {
     let payload = serde_json::json!({
@@ -103,6 +117,18 @@ pub fn show(app: &AppHandle, view: &View) {
             "install": setup.install,
             "hostname": setup.hostname,
             "origin": setup.origin,
+        })),
+        "networks": view.networks.as_ref().map(|networks| serde_json::json!({
+            "automatic": networks.automatic,
+            "chosen": networks.chosen,
+            "missing": networks.missing,
+            "list": networks.list.iter().map(|network| serde_json::json!({
+                "id": network.id,
+                "name": network.name,
+                "description": network.description,
+                "address": network.address,
+                "virtual": network.simulated,
+            })).collect::<Vec<_>>(),
         })),
         "stylePatch": view.style_patch,
         "forgetOnExit": view.forget_on_exit,
@@ -185,6 +211,20 @@ fn text() -> serde_json::Value {
             "用你自己的域名，三条里唯一带 HTTPS 的一条。代价是这台电脑对整个公网开着。",
             "Your own hostname, and the only one of the three with HTTPS on it. The price is \
              that this computer answers the whole internet."
+        ),
+        "network": t!("网卡", "Network card"),
+        "networkAuto": t!("自动（推荐）", "Automatic (recommended)"),
+        "networkGone": t!("之前选的网卡（不可用）", "The card you picked (unavailable)"),
+        "networkVirtual": t!("虚拟", "virtual"),
+        "networkWhy": t!(
+            "手机打不开链接时，换成和手机在同一网络的那张。已配对的手机用原来的地址仍能连，用新地址要重新扫码。",
+            "If the phone cannot open the link, pick the card on the same network as the phone. \
+             Paired phones still work at the old address; at the new one they have to scan again."
+        ),
+        "networkMissing": t!(
+            "之前选的网卡现在不可用，暂时改用自动选择。它恢复后，重新打开这张卡片就会用回它。",
+            "The card you picked is not available, so the automatic choice is standing in. \
+             Once it is back, reopen this card to use it again."
         ),
         "starting": t!("正在启动 cloudflared…", "Starting cloudflared…"),
         "startChannel": t!("启动这条通道", "Start this channel"),
@@ -294,7 +334,7 @@ pub fn script() -> String {
   if (window.__dshRemoteCard) return;
   window.__dshRemoteCard = true;
 
-  var root = null, head, lede, chan, chanWhy, warn, setup, code, portal, pin, link,
+  var root = null, head, lede, chan, chanWhy, warn, setup, nets, code, portal, pin, link,
       status, list, note, patch, keep, foot;
   var TEXT = {{}};
 
@@ -382,6 +422,14 @@ pub fn script() -> String {
       'background:var(--rc-bg);color:var(--rc-fg);font:12px/1.4 ui-monospace,' +
       'SFMono-Regular,Menlo,Consolas,monospace}}' +
       '.dsh-rc-setup button{{margin:9px 0 0}}' +
+      '.dsh-rc-nets{{margin:0 0 12px;font-size:12px;line-height:1.5}}' +
+      '.dsh-rc-nets select{{display:block;width:100%;box-sizing:border-box;' +
+      'margin:4px 0 0;padding:6px 8px;border-radius:7px;' +
+      'border:1px solid var(--rc-line);background:var(--rc-bg);' +
+      'color:var(--rc-fg);font:inherit;text-overflow:ellipsis}}' +
+      '.dsh-rc-nets small{{display:block;margin:4px 0 0;font-size:11px;' +
+      'color:var(--rc-muted)}}' +
+      '.dsh-rc-nets small.dsh-rc-bad{{color:var(--rc-danger)}}' +
       // The code itself. A grid of cells rather than an image: nothing is
       // fetched, and the quiet zone is padding on the frame around it.
       '.dsh-rc-code{{display:grid;gap:0;width:208px;margin:0 auto 11px;' +
@@ -473,6 +521,7 @@ pub fn script() -> String {
     chanWhy = make('p', 'dsh-rc-chan-why', right);
     warn = make('div', 'dsh-rc-warn', right);
     setup = make('div', 'dsh-rc-setup', right);
+    nets = make('div', 'dsh-rc-nets', right);
     status = make('p', 'dsh-rc-status', right);
     note = make('p', 'dsh-rc-note', right);
     list = make('ul', 'dsh-rc-list', right);
@@ -640,6 +689,50 @@ pub fn script() -> String {
     }}
   }}
 
+  /** The network card picker, on the local network of a machine with several.
+   *
+   *  Rebuilt only when what it shows changed: a device connecting redraws the
+   *  whole card, and that would close the list under the pointer. */
+  function paintNetworks(config) {{
+    var now = JSON.stringify([config, TEXT.network]);
+    if (nets.getAttribute('data-for') === now) return;
+    nets.setAttribute('data-for', now);
+    nets.style.display = config ? 'block' : 'none';
+    nets.textContent = '';
+    if (!config) return;
+
+    var row = make('label', '', nets);
+    make('span', '', row).textContent = TEXT.network || '';
+    var select = make('select', '', row);
+    function option(id, text) {{
+      var node = make('option', '', select);
+      node.value = id;
+      node.textContent = text;
+    }}
+    option('', (TEXT.networkAuto || '') +
+      (config.automatic ? ' — ' + config.automatic : ''));
+    config.list.forEach(function (one) {{
+      var about = [one.description, one.virtual ? TEXT.networkVirtual : '']
+        .filter(Boolean).join(' · ');
+      option(one.id, one.name + ' — ' + one.address + (about ? ' (' + about + ')' : ''));
+    }});
+    // Its own entry, so that Automatic is still a change to make: that is the
+    // way to drop a card that is not coming back.
+    if (config.missing) option('missing', TEXT.networkGone || '');
+    select.value = config.missing ? 'missing' : (config.chosen || '');
+    select.addEventListener('change', function () {{
+      // So that the redraw this asks for puts the list back to what was
+      // actually saved, even if that is what it said before.
+      nets.removeAttribute('data-for');
+      signal('remote-network?id=' + encodeURIComponent(select.value));
+    }});
+
+    if (config.missing) {{
+      make('small', 'dsh-rc-bad', nets).textContent = TEXT.networkMissing || '';
+    }}
+    make('small', '', nets).textContent = TEXT.networkWhy || '';
+  }}
+
   /** The matrix, as cells. Rebuilt only when the URL changed: the card
    *  updates every time a device connects, and redrawing nine hundred
    *  elements to say the same thing would make the code flicker. */
@@ -720,6 +813,7 @@ pub fn script() -> String {
 
     paintWarning(view.public);
     paintSetup(view);
+    paintNetworks(view.networks);
     paintCode(view.url || '');
 
     // Gated on the URL rather than on the code: with nowhere to send anyone,
@@ -1219,6 +1313,7 @@ mod tests {
             "remote-channel?to=lan",
             "remote-channel?to=tailscale",
             "remote-channel?to=cloudflare",
+            "remote-network?id=",
             "remote-start",
             "remote-public-off",
             "remote-cloudflare?token=",
@@ -1246,6 +1341,10 @@ mod tests {
             ("dsh-window://remote-channel?to=cloudflare-quick", false),
             ("dsh-window://remote-channel?to=ngrok", false),
             ("dsh-window://remote-channel", false),
+            ("dsh-window://remote-network?id=%7BA-1%7D", true),
+            // Empty is the automatic choice; absent is a lost payload.
+            ("dsh-window://remote-network?id=", true),
+            ("dsh-window://remote-network", false),
             ("dsh-window://remote-start", true),
             ("dsh-window://remote-public-off", true),
             // Both halves or neither: half a configuration saves a hostname

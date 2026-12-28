@@ -337,7 +337,7 @@ pub struct Remote {
 /// from one.
 fn raise(app: Option<&AppHandle>, kind: TunnelType) -> Box<dyn RemoteTunnel> {
     match kind {
-        TunnelType::Lan => Box::new(LanTunnel::default()),
+        TunnelType::Lan => Box::new(LanTunnel::new(app)),
         TunnelType::Tailscale => Box::new(TailscaleTunnel::default()),
         TunnelType::Cloudflare => Box::new(CloudflareTunnel::new(app)),
     }
@@ -939,6 +939,7 @@ fn waiting(app: &AppHandle, remote: &Remote, error: Option<String>) {
             hint,
             channel,
             setup: setup(app, remote, channel),
+            networks: networks(app, channel),
             public: exposed(app),
             style_patch: style::enabled(),
             forget_on_exit: crate::settings::forget_pairings_on_exit(app),
@@ -971,6 +972,31 @@ fn setup(app: &AppHandle, remote: &Remote, kind: TunnelType) -> Option<card::Set
             .unwrap()
             .as_ref()
             .map(|live| format!("http://localhost:{}", live.port)),
+    })
+}
+
+/// The network card picker, or `None` where there is nothing to pick: another
+/// channel, or a machine with one card and no choice standing.
+fn networks(app: &AppHandle, kind: TunnelType) -> Option<card::Networks> {
+    if kind != TunnelType::Lan {
+        return None;
+    }
+
+    let (list, automatic) = tunnel::networks();
+    let wanted = crate::settings::lan_network(app);
+    if list.len() < 2 && wanted.is_none() {
+        return None;
+    }
+    let (chosen, missing) = match wanted {
+        Some(id) if list.iter().any(|network| network.id == id) => (Some(id), false),
+        Some(_) => (None, true),
+        None => (None, false),
+    };
+    Some(card::Networks {
+        list,
+        automatic,
+        chosen,
+        missing,
     })
 }
 
@@ -1206,6 +1232,34 @@ fn switch_to(app: &AppHandle, kind: TunnelType) {
         crate::settings::set_channel(&app, kind);
 
         let started = remote.switch(kind).and_then(|()| remote.start());
+        present(&app, &remote, started);
+    });
+}
+
+/// The card's network picker: publish this card's address, or go back to
+/// choosing one automatically for an empty `id`.
+///
+/// Asks nothing first, unlike [`channel`]: the fence admits every address this
+/// machine has, so a phone paired at the old one goes on working there.
+pub fn network(app: &AppHandle, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let Some(remote) = app.try_state::<Remote>() else {
+            return;
+        };
+        // Only from the card, for the reason in `start_channel`.
+        if !remote.card.load(Ordering::Relaxed) || remote.channel() != TunnelType::Lan {
+            return;
+        }
+
+        // A card unplugged while the list was open is not written down; the
+        // redraw below takes it off the list.
+        if id.is_empty() || tunnel::networks().0.iter().any(|one| one.id == id) {
+            crate::settings::set_lan_network(&app, &id);
+        }
+
+        let started = remote.start();
         present(&app, &remote, started);
     });
 }
@@ -1496,6 +1550,7 @@ fn redraw(app: &AppHandle, remote: &Remote, hint: Option<String>) {
             hint,
             channel,
             setup: setup(app, remote, channel),
+            networks: networks(app, channel),
             public: exposed(app),
             style_patch: style::enabled(),
             forget_on_exit: crate::settings::forget_pairings_on_exit(app),

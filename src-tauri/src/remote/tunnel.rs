@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use http::HeaderMap;
+use tauri::AppHandle;
 
 /// Which channel the phone came in over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,13 +312,29 @@ pub trait RemoteTunnel: Send + Sync {
 /// the fence.
 #[derive(Default)]
 pub struct LanTunnel {
+    /// Where the card the user picked is read from, on every [`start`]: that
+    /// is what makes a new choice take effect without a new tunnel. `None` is
+    /// the test harness, which has picked nothing.
+    ///
+    /// [`start`]: RemoteTunnel::start
+    app: Option<AppHandle>,
     port: Option<u16>,
     base: Option<String>,
 }
 
+impl LanTunnel {
+    pub fn new(app: Option<&AppHandle>) -> Self {
+        Self {
+            app: app.cloned(),
+            ..Self::default()
+        }
+    }
+}
+
 impl RemoteTunnel for LanTunnel {
     fn start(&mut self, local_gateway_port: u16) -> Result<(), TunnelError> {
-        let address = best_address().ok_or(TunnelError::NoAddress)?;
+        let wanted = self.app.as_ref().and_then(crate::settings::lan_network);
+        let address = best_address(wanted.as_deref()).ok_or(TunnelError::NoAddress)?;
         self.port = Some(local_gateway_port);
         self.base = Some(format!("http://{address}:{local_gateway_port}"));
         Ok(())
@@ -549,51 +566,129 @@ pub fn addresses() -> Vec<Ipv4Addr> {
 /// Two cards that tie even then — a laptop with Wi-Fi and a dock both up — go
 /// to whichever `if_addrs` enumerates second. Both are normally on the same
 /// network and both normally work.
-pub fn best_address() -> Option<Ipv4Addr> {
-    let interfaces = if_addrs::get_if_addrs().ok()?;
-    let adapters = adapters();
-
-    let cards = interfaces
-        .into_iter()
-        .filter_map(|interface| match interface.addr.ip() {
-            IpAddr::V4(address) => {
-                #[cfg(windows)]
-                let id = &interface.adapter_name;
-                #[cfg(not(windows))]
-                let id = &interface.name;
-                let adapter = adapters.get(id).cloned().unwrap_or_default();
-                Some(Card {
-                    label: format!("{} {}", interface.name, adapter.description),
-                    address,
-                    gateway: adapter.gateway,
-                })
-            }
-            IpAddr::V6(_) => None,
-        })
-        .collect();
-    choose(cards, routed_address())
+///
+/// `wanted` is the card the user picked instead, by [`Card::id`], and beats all
+/// of it for as long as that card has an address. One that is unplugged or
+/// gone falls back to the automatic answer: a QR code that might work is better
+/// than none.
+pub fn best_address(wanted: Option<&str>) -> Option<Ipv4Addr> {
+    pick(&cards(), wanted, routed_address()).map(|card| card.address)
 }
 
 /// One IPv4 address and what is known about the card holding it.
 struct Card {
-    /// The name and the description together, for [`is_virtual`] to search.
-    label: String,
+    /// What the user's choice is stored as. The adapter's GUID on Windows,
+    /// where the name is the user's to change; the interface name elsewhere.
+    /// Not the address, which DHCP moves.
+    id: String,
+    name: String,
+    /// See [`Adapter::description`]. Empty where there is none.
+    description: String,
     address: Ipv4Addr,
     gateway: bool,
 }
 
-/// [`best_address`] without the machine: pure, so a test can hold it.
-fn choose(cards: Vec<Card>, routed: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-    cards
+impl Card {
+    /// The name and the description together, for [`is_virtual`] to search.
+    fn label(&self) -> String {
+        format!("{} {}", self.name, self.description)
+    }
+}
+
+/// Every IPv4 address on a card that is connected to something.
+fn cards() -> Vec<Card> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let adapters = adapters();
+
+    interfaces
         .into_iter()
-        .filter(|card| reachable(card.address))
-        .max_by_key(|card| {
-            (
-                rank(&card.label, Some(card.address) == routed),
-                card.gateway,
-            )
+        .filter_map(|interface| {
+            let IpAddr::V4(address) = interface.addr.ip() else {
+                return None;
+            };
+            #[cfg(windows)]
+            let id = interface.adapter_name;
+            #[cfg(not(windows))]
+            let id = interface.name.clone();
+            let adapter = adapters.get(&id).cloned().unwrap_or_default();
+            // An unplugged card keeps an address that was typed in by hand.
+            if adapter.down {
+                return None;
+            }
+            Some(Card {
+                id,
+                name: interface.name,
+                description: adapter.description,
+                address,
+                gateway: adapter.gateway,
+            })
         })
-        .map(|card| card.address)
+        .collect()
+}
+
+/// [`best_address`] without the machine: pure, so a test can hold it.
+fn pick<'a>(
+    cards: &'a [Card],
+    wanted: Option<&str>,
+    routed: Option<Ipv4Addr>,
+) -> Option<&'a Card> {
+    let best = |id: Option<&str>| {
+        cards
+            .iter()
+            .filter(|card| reachable(card.address) && id.is_none_or(|id| card.id == id))
+            .max_by_key(|card| {
+                (
+                    rank(&card.label(), Some(card.address) == routed),
+                    card.gateway,
+                )
+            })
+    };
+    wanted.and_then(|id| best(Some(id))).or_else(|| best(None))
+}
+
+/// A card the user can pick for the QR code.
+pub struct Network {
+    /// See [`Card::id`].
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// What picking it would publish.
+    pub address: Ipv4Addr,
+    /// Whether [`best_address`] takes it for a virtual one.
+    pub simulated: bool,
+}
+
+/// Everything there is to pick from, real cards first, and the address the
+/// automatic choice comes to.
+pub fn networks() -> (Vec<Network>, Option<Ipv4Addr>) {
+    let cards = cards();
+    let routed = routed_address();
+    let automatic = pick(&cards, None, routed).map(|card| card.address);
+    (offered(&cards, routed), automatic)
+}
+
+/// One entry a card, however many addresses it holds: the choice is of a card.
+fn offered(cards: &[Card], routed: Option<Ipv4Addr>) -> Vec<Network> {
+    let mut networks: Vec<Network> = Vec::new();
+    for card in cards.iter().filter(|card| reachable(card.address)) {
+        if networks.iter().any(|network| network.id == card.id) {
+            continue;
+        }
+        let Some(best) = pick(cards, Some(&card.id), routed) else {
+            continue;
+        };
+        networks.push(Network {
+            id: best.id.clone(),
+            name: best.name.clone(),
+            description: best.description.clone(),
+            address: best.address,
+            simulated: is_virtual(&best.label()),
+        });
+    }
+    networks.sort_by_key(|network| network.simulated);
+    networks
 }
 
 /// What `if_addrs` does not say about a card.
@@ -604,6 +699,8 @@ struct Adapter {
     description: String,
     /// Whether it has an IPv4 default gateway.
     gateway: bool,
+    /// Whether Windows says it is not connected.
+    down: bool,
 }
 
 /// Every card's [`Adapter`], by the GUID `if_addrs` calls `adapter_name`.
@@ -617,6 +714,7 @@ fn adapters() -> HashMap<String, Adapter> {
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusDown;
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     let mut found = HashMap::new();
@@ -661,6 +759,7 @@ fn adapters() -> HashMap<String, Adapter> {
                 Adapter {
                     description: unsafe { wide(adapter.Description) },
                     gateway: !adapter.FirstGatewayAddress.is_null(),
+                    down: adapter.OperStatus == IfOperStatusDown,
                 },
             );
         }
@@ -841,12 +940,18 @@ mod tests {
         }
     }
 
-    fn card(label: &str, address: [u8; 4], gateway: bool) -> Card {
+    fn card(name: &str, address: [u8; 4], gateway: bool) -> Card {
         Card {
-            label: label.into(),
+            id: name.into(),
+            name: name.into(),
+            description: String::new(),
             address: address.into(),
             gateway,
         }
+    }
+
+    fn chosen(cards: &[Card], routed: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        pick(cards, None, routed).map(|card| card.address)
     }
 
     /// The machine in #20: a TUN proxy holds the route on an address no phone
@@ -867,9 +972,9 @@ mod tests {
                     card(host_only, [192, 168, 56, 1], false),
                 ]
             };
-            assert_eq!(choose(cards(), routed), Some(lan), "{host_only}");
-            let reversed = cards().into_iter().rev().collect();
-            assert_eq!(choose(reversed, routed), Some(lan), "{host_only} first");
+            assert_eq!(chosen(&cards(), routed), Some(lan), "{host_only}");
+            let reversed: Vec<_> = cards().into_iter().rev().collect();
+            assert_eq!(chosen(&reversed, routed), Some(lan), "{host_only} first");
         }
     }
 
@@ -879,11 +984,11 @@ mod tests {
         let wifi = Ipv4Addr::new(192, 168, 1, 9);
         let vpn = || card("Corp VPN", [10, 8, 0, 2], true);
         let cards = vec![card("Wi-Fi", wifi.octets(), false), vpn()];
-        assert_eq!(choose(cards, None), Some(wifi));
+        assert_eq!(chosen(&cards, None), Some(wifi));
 
         let dock = card("Ethernet", [192, 168, 2, 9], true);
         let cards = vec![card("Wi-Fi", wifi.octets(), false), dock];
-        assert_eq!(choose(cards, Some(wifi)), Some(wifi));
+        assert_eq!(chosen(&cards, Some(wifi)), Some(wifi));
     }
 
     /// The two enumerations have to agree on what a card is called, or every
@@ -903,7 +1008,45 @@ mod tests {
                 );
             }
         }
-        println!("best: {:?}", best_address());
+        println!("best: {:?}", best_address(None));
+    }
+
+    /// The user's choice beats every rule above, and a card that has gone or
+    /// lost its address hands back to them.
+    #[test]
+    fn the_card_the_user_picked_wins_while_it_is_there() {
+        let cards = [
+            card("Wi-Fi", [192, 168, 1, 9], true),
+            card("Corp VPN", [10, 8, 0, 2], false),
+            card("Dock", [169, 254, 3, 4], false),
+        ];
+        let wifi = Some(Ipv4Addr::new(192, 168, 1, 9));
+        let at = |wanted| pick(&cards, Some(wanted), wifi).map(|card| card.address);
+        assert_eq!(at("Corp VPN"), Some(Ipv4Addr::new(10, 8, 0, 2)));
+        assert_eq!(at("Unplugged"), wifi);
+        assert_eq!(at("Dock"), wifi, "no DHCP lease is no address");
+    }
+
+    #[test]
+    fn each_usable_card_is_offered_once_and_real_ones_first() {
+        let cards = [
+            card("Corp VPN", [10, 8, 0, 2], false),
+            card("Wi-Fi", [192, 168, 1, 9], true),
+            card("Wi-Fi", [192, 168, 1, 10], true),
+            card("Bettbox", [198, 18, 0, 1], true),
+        ];
+        let routed = Some(Ipv4Addr::new(192, 168, 1, 9));
+        let offered: Vec<_> = offered(&cards, routed)
+            .into_iter()
+            .map(|network| (network.name, network.address, network.simulated))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                ("Wi-Fi".into(), Ipv4Addr::new(192, 168, 1, 9), false),
+                ("Corp VPN".into(), Ipv4Addr::new(10, 8, 0, 2), true),
+            ]
+        );
     }
 
     /// The names are matched case-insensitively and as substrings, because what
