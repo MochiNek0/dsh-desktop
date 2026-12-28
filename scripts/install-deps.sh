@@ -1039,6 +1039,7 @@ install_package() {
     from=$4
     to=$5
 
+    clear_interrupted "$prefix"
     rank_registries "$node" "$cli" "$from"
     sources=$RANKED
 
@@ -1557,6 +1558,29 @@ node_prefix() {
     real_prefix "$1" "$2"
 }
 
+# Whether a `-g` install into this prefix left a dsh that can be run: the package
+# and the shim both. npm takes the shim away before it unpacks the new package
+# and puts it back last, so an update cut short leaves a `package.json`, already
+# saying the new version, with no `bin/dsh` to run it by.
+dsh_present() {
+    [ -f "$1/lib/node_modules/$PACKAGE/package.json" ] && [ -x "$1/bin/dsh" ]
+}
+
+# Take away what an interrupted npm moved aside, so that the next one can run.
+#
+# npm renames the package it is replacing to `.dsh-<hash>`, the same name every
+# time, and only deletes it at the end. Killed in between it stays, and every
+# later install dies renaming onto it with ENOTEMPTY. (Not on Windows, where that
+# is an EPERM that npm copes with.) Left alone while there is a dsh that works.
+clear_interrupted() {
+    if dsh_present "$1"; then return 0; fi
+    for _left in "$1/lib/node_modules/${PACKAGE%/*}"/.dsh-????????; do
+        [ -d "$_left" ] || continue
+        say "清理上次中断的安装留下的 $_left"
+        rm -rf "$_left"
+    done
+}
+
 # Whether a `-g` install into this prefix put a pnpm there, and whether it was
 # ours. Read-only, both of them: the same prefix layout the dsh check above uses.
 pnpm_present() {
@@ -1604,7 +1628,7 @@ list_nodes() {
         if [ -n "$_cli" ]; then
             _prefix=$(node_prefix "$_exe" "$_cli")
             _manifest="$_prefix/lib/node_modules/$PACKAGE/package.json"
-            if [ -f "$_manifest" ]; then
+            if dsh_present "$_prefix"; then
                 _hasdsh=true
                 _dshver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_manifest" | head -n 1)
             fi
@@ -1645,6 +1669,7 @@ switch_node() {
     prefix=$(node_prefix "$NODE_EXE" "$cli")
     manifest="$prefix/lib/node_modules/$PACKAGE/package.json"
     [ -f "$manifest" ] || fail "$(t "这个 Node 里没有安装 dsh（$prefix），无法直接切换。" "This Node has no dsh installed ($prefix), so there is nothing to switch to.")"
+    dsh_present "$prefix" || fail "$(t "这个 Node 里的 dsh 不完整（$prefix），多半是上次安装或更新中途被打断了，请重新安装 dsh。" "The dsh in this Node is incomplete ($prefix), most likely because an install or update was interrupted. Install dsh again.")"
 
     read_marker
     nodedir=$(dirname "$NODE_EXE")

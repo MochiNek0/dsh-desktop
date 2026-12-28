@@ -932,6 +932,18 @@ function Get-NodePrefix([string] $Exe, [string] $Cli) {
     return (Get-Prefix $Exe $Cli)
 }
 
+# Whether a `-g` install into this prefix left a dsh that can be run: the package
+# and the shim both. npm takes the shim away before it unpacks the new package
+# and puts it back last, so an update cut short leaves a `package.json`, already
+# saying the new version, with no `dsh.cmd` beside it. Going by the manifest
+# alone offered that wreck as "has dsh", with a button to switch to it and none
+# to install over it.
+function Test-Dsh([string] $Prefix) {
+    if (-not $Prefix) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $Prefix "node_modules\$Package\package.json")) -and
+        (Test-Path -LiteralPath (Join-Path $Prefix 'dsh.cmd'))
+}
+
 # Whether a `-g` install into this prefix put a pnpm there, and whether it was
 # ours. Read-only, both of them: the same prefix layout the dsh checks use.
 function Test-Pnpm([string] $Prefix) {
@@ -1781,7 +1793,7 @@ function List-Nodes {
             try { $prefix = Get-NodePrefix $n.Exe $cli } catch { $prefix = $null }
             if ($prefix) {
                 $manifest = Join-Path $prefix "node_modules\$Package\package.json"
-                if (Test-Path -LiteralPath $manifest) {
+                if (Test-Dsh $prefix) {
                     $hasDsh = $true
                     try {
                         $m = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1844,6 +1856,9 @@ function Switch-Node {
     $manifest = Join-Path $prefix "node_modules\$Package\package.json"
     if (-not (Test-Path -LiteralPath $manifest)) {
         Fail (T "这个 Node 里没有安装 dsh（$prefix），无法直接切换。" "This Node has no dsh installed ($prefix), so there is nothing to switch to.")
+    }
+    if (-not (Test-Dsh $prefix)) {
+        Fail (T "这个 Node 里的 dsh 不完整（$prefix），多半是上次安装或更新中途被打断了，请重新安装 dsh。" "The dsh in this Node is incomplete ($prefix), most likely because an install or update was interrupted. Install dsh again.")
     }
 
     $state = Read-Marker

@@ -822,8 +822,12 @@ fn root_of(bin: &Path) -> PathBuf {
 /// The `version` field of the installed package's manifest — a file read rather
 /// than a `dsh --version`, which costs a Node startup.
 fn manifest_version(root: &Path) -> Option<Version> {
-    let manifest = root.join("node_modules/@deepseek-ai/dsh/package.json");
-    let manifest = std::fs::read_to_string(manifest).ok()?;
+    package_version(&root.join("node_modules/@deepseek-ai/dsh"))
+}
+
+/// [`manifest_version`], given the package's own directory.
+fn package_version(package: &Path) -> Option<Version> {
+    let manifest = std::fs::read_to_string(package.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
     Version::parse(manifest.get("version")?.as_str()?).ok()
 }
@@ -917,7 +921,219 @@ fn node_version(printed: &str) -> Option<Version> {
 /// directly, because it does not run the gate and must not reach a different
 /// conclusion than it would have.
 pub fn needs_setup(app: &AppHandle) -> bool {
+    // First, because it settles whether there is a dsh to find, and the search
+    // path decides its order once and keeps it.
+    restore_interrupted(app);
     current(app).is_none() || !node_is_new_enough(app)
+}
+
+/// Put back the dsh an interrupted npm left set aside, if that is why there is
+/// none.
+///
+/// npm replaces a global package by renaming the old one and its shims to
+/// `.dsh-<hash>` and the like, unpacking the new one, and linking the shims
+/// last. Killed in between — a quit during an update, a power cut — it never
+/// renames them back, and the whole of a working dsh sits there under names
+/// nothing looks for. Undoing the rename costs no download, so it is done
+/// without asking. The update that was cut short is simply offered again.
+///
+/// Once per launch, and only when no dsh is found anywhere: a dsh elsewhere on
+/// the PATH is the one to run, not this.
+fn restore_interrupted(app: &AppHandle) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+
+    // `call_once` also holds a second caller until the first is done: the early
+    // start and the boot both ask, from threads of their own.
+    ONCE.call_once(|| {
+        if std::env::var_os("DSH_BIN").is_some() {
+            return;
+        }
+        // Not [`search_path`]: that fixes its order on the first call, by
+        // whether the PATH has a dsh, which is what this may be about to change.
+        let dirs: Vec<PathBuf> = bootstrap(app)
+            .prefix
+            .as_deref()
+            .map(shim_dir)
+            .into_iter()
+            .chain(std::env::split_paths(&crate::login_env::path()))
+            .collect();
+        if dsh_on(&dirs) {
+            return;
+        }
+        let Some(aside) = dirs.iter().find_map(|dir| set_aside(dir)) else {
+            return;
+        };
+        // An npm still at work looks exactly the same on disk, and moving files
+        // under it would break an install that was going to succeed.
+        if npm_is_installing() {
+            eprintln!("dsh-desktop: npm is still installing; leaving the dsh it set aside alone");
+            return;
+        }
+        match aside.restore() {
+            Ok(()) => eprintln!(
+                "dsh-desktop: an install of dsh was interrupted; put back {}",
+                aside.version
+            ),
+            Err(error) => {
+                eprintln!("dsh-desktop: could not put back the dsh npm set aside: {error}")
+            }
+        }
+    });
+}
+
+/// A whole dsh under the names npm retired it to; see [`restore_interrupted`].
+struct SetAside {
+    version: Version,
+    /// The package: where it is, and where it belongs.
+    package: (PathBuf, PathBuf),
+    /// The shims, the same way, the one that gets run last.
+    shims: Vec<(PathBuf, PathBuf)>,
+}
+
+/// The one entry of `dir` that npm would have renamed `name` to: a dot, the
+/// name, and up to eight letters or digits of hash. `None` for two of them,
+/// which leaves no telling which is the newer.
+fn retired(dir: &Path, name: &str) -> Option<PathBuf> {
+    let prefix = format!(".{name}-");
+    let mut found = std::fs::read_dir(dir).ok()?.flatten().filter(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .and_then(|entry| entry.strip_prefix(&prefix))
+            .is_some_and(|hash| {
+                (1..=8).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    });
+    let only = found.next()?;
+    found.next().is_none().then(|| only.path())
+}
+
+/// What an interrupted npm set aside of the dsh whose shims belong in `dir`,
+/// when all of it is there to put back.
+fn set_aside(dir: &Path) -> Option<SetAside> {
+    let (names, modules): (&[&str], PathBuf) = if cfg!(windows) {
+        (&["dsh", "dsh.ps1", "dsh.cmd"], dir.join("node_modules"))
+    } else {
+        (&["dsh"], dir.parent()?.join("lib").join("node_modules"))
+    };
+    let runs = names.last()?;
+    let shims: Vec<(PathBuf, PathBuf)> = names
+        .iter()
+        .filter_map(|name| Some((retired(dir, name)?, dir.join(name))))
+        .collect();
+    if !shims.iter().any(|(_, to)| to.ends_with(runs)) {
+        return None;
+    }
+
+    let home = modules.join(PACKAGE);
+    let from = retired(home.parent()?, "dsh")?;
+    let version = package_version(&from)?;
+
+    // Whatever is in its place has to be recognisably the *other* version. npm
+    // falls back to moving file by file when Windows refuses the rename, and
+    // killed in that, each side holds half of the same dsh: the version is then
+    // the same on both, or gone from one.
+    if std::fs::symlink_metadata(&home).is_ok_and(|found| !found.is_dir())
+        || (home.exists() && package_version(&home).is_none_or(|new| new == version))
+    {
+        return None;
+    }
+
+    Some(SetAside {
+        version,
+        package: (from, home),
+        shims,
+    })
+}
+
+impl SetAside {
+    fn restore(&self) -> std::io::Result<()> {
+        let (from, home) = &self.package;
+        // Not a name [`retired`] or npm would take for one of npm's own.
+        let partial = home.with_file_name(".dsh-interrupted");
+        let replaced = home.exists();
+        if replaced {
+            if partial.exists() {
+                std::fs::remove_dir_all(&partial)?;
+            }
+            std::fs::rename(home, &partial)?;
+        }
+        if let Err(error) = std::fs::rename(from, home) {
+            if replaced {
+                let _ = std::fs::rename(&partial, home);
+            }
+            return Err(error);
+        }
+        for (from, to) in &self.shims {
+            std::fs::rename(from, to)?;
+        }
+
+        // Tens of thousands of files, and nothing waits for them to go.
+        if replaced {
+            std::thread::spawn(move || {
+                if let Err(error) = std::fs::remove_dir_all(&partial) {
+                    eprintln!(
+                        "dsh-desktop: could not remove {}: {error}",
+                        partial.display()
+                    );
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether some npm on this machine is installing globally right now. `true`
+/// when the processes cannot be listed: this guards a rename that would break
+/// one, so not knowing is a reason to stay away.
+fn npm_is_installing() -> bool {
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" -ErrorAction Stop | \
+             ForEach-Object { $_.CommandLine }; 'listed'",
+        ]);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        command.args(["-c", "ps -axww -o args= && echo listed"]);
+        command
+    };
+    command.stdin(Stdio::null());
+    unbundle(&mut command);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    match printed(command, VERSION_TIMEOUT) {
+        Some(listed) if listed.trim_end().ends_with("listed") => {
+            listed.lines().any(installs_globally)
+        }
+        _ => true,
+    }
+}
+
+/// Whether a command line is an npm that may be replacing a global package.
+///
+/// Two shapes: the arguments as typed, which is what Windows shows, and the
+/// title npm gives itself elsewhere, which is `npm install <packages>` with
+/// every flag left out — so there a plain `npm install` counts too.
+fn installs_globally(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if !line.contains("npm") {
+        return false;
+    }
+    let titled = words.first() == Some(&"npm")
+        && words.get(1).is_some_and(|verb| {
+            ["install", "i", "add", "update", "up", "upgrade", "uninstall"].contains(verb)
+        });
+    titled
+        || words.iter().any(|word| {
+            ["-g", "--global", "--location=global"].contains(&word.trim_matches('"'))
+                || word.trim_matches('"').starts_with(PACKAGE)
+        })
 }
 
 /// What the loading page is told while the checks and the install they can lead
@@ -2629,9 +2845,10 @@ fn shell_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        dsh_on, executable, first_writable_prefix, host_entries, marker, mode_of, node_first,
-        node_version, package_root, prefix_of, present, resolve, shim_dir, writable, DSH, FETCHES,
-        NODE_MINIMUM, PACKAGE, PUBLIC_REGISTRY,
+        dsh_on, executable, first_writable_prefix, host_entries, installs_globally, marker, mode_of,
+        node_first, node_version, npm_is_installing, package_root, package_version, prefix_of,
+        present, resolve, retired, set_aside, shim_dir, writable, DSH, FETCHES, NODE_MINIMUM,
+        PACKAGE, PUBLIC_REGISTRY,
     };
     use crate::settings::{Channel, RegistrySource};
     use semver::Version;
@@ -3102,6 +3319,99 @@ mod tests {
             std::fs::write(dir.join(name), b"").expect("the shim");
             assert!(dsh_on(&[empty.clone(), dir]), "did not spot {name}");
         }
+    }
+
+    /// The layout an interrupted npm leaves, as found on a real machine: the
+    /// old dsh whole under its retired names, the new one half unpacked.
+    fn interrupted(scratch: &Scratch, new: Option<&str>) -> (PathBuf, PathBuf) {
+        let (dir, modules) = if cfg!(windows) {
+            (scratch.at("p"), scratch.at("p/node_modules"))
+        } else {
+            (scratch.at("p/bin"), scratch.at("p/lib/node_modules"))
+        };
+        let scope = modules.join("@deepseek-ai");
+        let package = |name: &str, version: &str| {
+            std::fs::create_dir_all(scope.join(name)).expect("the package");
+            let manifest = format!(r#"{{"version":"{version}"}}"#);
+            std::fs::write(scope.join(name).join("package.json"), manifest).expect("manifest");
+        };
+        package(".dsh-iB1UbO7S", "0.3.0-rc.5");
+        if let Some(new) = new {
+            package("dsh", new);
+        }
+        std::fs::create_dir_all(&dir).expect("the shim directory");
+        for shim in [".dsh-TX0Kc7MX", ".dsh.cmd-TfMO7Ckl", ".dsh.ps1-vxoCxZg0"] {
+            std::fs::write(dir.join(shim), b"old").expect("a retired shim");
+        }
+        // The app's own marker, which only looks like one of npm's.
+        std::fs::write(dir.join(".dsh-owns-pnpm"), b"").expect("the pnpm marker");
+        (dir, scope.join("dsh"))
+    }
+
+    #[test]
+    fn puts_back_the_dsh_an_interrupted_npm_set_aside() {
+        for (name, new) in [("over", Some("0.4.0-rc.1")), ("bare", None)] {
+            let scratch = Scratch::new(&format!("restore-{name}"));
+            let (dir, home) = interrupted(&scratch, new);
+
+            let aside = set_aside(&dir).expect("something to put back");
+            aside.restore().expect("put back");
+
+            assert_eq!(package_version(&home), Version::parse("0.3.0-rc.5").ok());
+            assert!(dsh_on(std::slice::from_ref(&dir)));
+            assert!(dir.join(".dsh-owns-pnpm").exists());
+            assert!(set_aside(&dir).is_none(), "nothing is left to put back");
+        }
+    }
+
+    /// Each of these may be half a dsh, or not npm's at all.
+    #[test]
+    fn leaves_alone_what_may_not_be_a_whole_dsh() {
+        let scratch = Scratch::new("restore-same");
+        let (dir, home) = interrupted(&scratch, Some("0.3.0-rc.5"));
+        assert!(set_aside(&dir).is_none(), "the same version on both sides");
+        std::fs::remove_file(home.join("package.json")).expect("removed");
+        assert!(set_aside(&dir).is_none(), "no version on one side");
+
+        let scratch = Scratch::new("restore-two");
+        let (dir, home) = interrupted(&scratch, None);
+        std::fs::create_dir_all(home.with_file_name(".dsh-AAAAAAAA")).expect("a second one");
+        assert!(set_aside(&dir).is_none(), "two to choose between");
+
+        let scratch = Scratch::new("restore-shim");
+        let (dir, _) = interrupted(&scratch, None);
+        let shim = if cfg!(windows) { "dsh.cmd" } else { "dsh" };
+        std::fs::remove_file(retired(&dir, shim).expect("the shim")).expect("removed");
+        assert!(set_aside(&dir).is_none(), "no shim to run it by");
+    }
+
+    #[test]
+    fn tells_a_global_npm_install_from_other_nodes() {
+        for line in [
+            r#""D:\nodejs\node.exe" D:\nodejs\node_modules\npm\bin\npm-cli.js install -g --prefix=D:\nodejs @deepseek-ai/dsh@latest"#,
+            r#""node.exe" "D:\nodejs/node_modules/npm/bin/npm-cli.js" update --global"#,
+            "npm install @deepseek-ai/dsh@latest",
+            "npm update",
+        ] {
+            assert!(installs_globally(line), "{line}");
+        }
+        for line in [
+            r#""D:\nodejs\node.exe" D:\nodejs/node_modules/pnpm/bin/pnpm.cjs run dev"#,
+            r#"node "D:\nodejs\node_modules\npm\bin\npm-cli.js" run dev"#,
+            "node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js web",
+            "npm run dev",
+            "listed",
+        ] {
+            assert!(!installs_globally(line), "{line}");
+        }
+    }
+
+    /// The real listing, so that a query that stopped working — and would
+    /// quietly turn the restore off for good — is noticed.
+    #[test]
+    #[ignore = "lists this machine's processes; fails while an npm install is running"]
+    fn the_process_listing_answers() {
+        assert!(!npm_is_installing());
     }
 
     /// A directory of this test's own, gone again when the test ends. Both
