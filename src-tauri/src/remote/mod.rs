@@ -123,6 +123,10 @@ const STARTUP: Duration = Duration::from_secs(45);
 /// How often the card looks while a tunnel is coming up.
 const STARTUP_TICK: Duration = Duration::from_millis(300);
 
+/// How often [`watch_networks`] reads the network cards. A change is acted on at
+/// the second look, so this is half of what the user waits.
+const NETWORK_TICK: Duration = Duration::from_secs(1);
+
 /// How often it looks once nobody is watching the card: only the tray and the
 /// idle timer are waiting on it then, and neither is in a hurry.
 const IDLE_POLL: Duration = Duration::from_secs(2);
@@ -321,6 +325,8 @@ pub struct Remote {
     /// reached from every redraw of a running public tunnel and must start one
     /// thread rather than one per draw.
     idle_watch: AtomicBool,
+    /// Whether [`watch_networks`] is running.
+    network_watch: AtomicBool,
     /// Asked once — it costs a second and a megabyte of text — and remembered.
     firewall: OnceLock<firewall::Firewall>,
 }
@@ -337,7 +343,7 @@ pub struct Remote {
 /// from one.
 fn raise(app: Option<&AppHandle>, kind: TunnelType) -> Box<dyn RemoteTunnel> {
     match kind {
-        TunnelType::Lan => Box::new(LanTunnel::default()),
+        TunnelType::Lan => Box::new(LanTunnel::new(app)),
         TunnelType::Tailscale => Box::new(TailscaleTunnel::default()),
         TunnelType::Cloudflare => Box::new(CloudflareTunnel::new(app)),
     }
@@ -393,6 +399,7 @@ impl Remote {
             card: AtomicBool::new(false),
             note: Mutex::new(None),
             idle_watch: AtomicBool::new(false),
+            network_watch: AtomicBool::new(false),
             firewall: OnceLock::new(),
         }
     }
@@ -503,6 +510,20 @@ impl Remote {
             shutdown: Some(stop),
         });
         Ok(())
+    }
+
+    /// Bring the published address up to date with the network cards, and answer
+    /// whether it changed. See [`tunnel::follow`].
+    fn follow(&self) -> bool {
+        let running = self.running.lock().unwrap();
+        let Some(live) = running.as_ref() else {
+            return false;
+        };
+        let moved = tunnel::follow(self.shared.tunnel.lock().unwrap().as_mut(), live.port);
+        if moved {
+            self.shared.forget_authorities();
+        }
+        moved
     }
 
     /// Move to another channel, on the socket that is already bound.
@@ -864,7 +885,8 @@ pub fn exposed(app: &AppHandle) -> Option<String> {
 /// button and the watcher below, and they all want the same card — which is why
 /// the nonce is minted here rather than by whichever of them happened to run.
 fn present(app: &AppHandle, remote: &Remote, started: Result<(), String>) {
-    remote.card.store(true, Ordering::Relaxed);
+    remote.card.store(true, Ordering::SeqCst);
+    watch_networks(app);
 
     // The tunnel may have arrived somewhere new since the last draw, and the
     // tray's standing warning is the one thing that has to be right whether or
@@ -939,6 +961,7 @@ fn waiting(app: &AppHandle, remote: &Remote, error: Option<String>) {
             hint,
             channel,
             setup: setup(app, remote, channel),
+            networks: networks(app, channel),
             public: exposed(app),
             style_patch: style::enabled(),
             forget_on_exit: crate::settings::forget_pairings_on_exit(app),
@@ -971,6 +994,31 @@ fn setup(app: &AppHandle, remote: &Remote, kind: TunnelType) -> Option<card::Set
             .unwrap()
             .as_ref()
             .map(|live| format!("http://localhost:{}", live.port)),
+    })
+}
+
+/// The network card picker, or `None` where there is nothing to pick: another
+/// channel, or a machine with one card and no choice standing.
+fn networks(app: &AppHandle, kind: TunnelType) -> Option<card::Networks> {
+    if kind != TunnelType::Lan {
+        return None;
+    }
+
+    let (list, automatic) = tunnel::networks();
+    let wanted = crate::settings::lan_network(app);
+    if list.len() < 2 && wanted.is_none() {
+        return None;
+    }
+    let (chosen, missing) = match wanted {
+        Some(id) if list.iter().any(|network| network.id == id) => (Some(id), false),
+        Some(_) => (None, true),
+        None => (None, false),
+    };
+    Some(card::Networks {
+        list,
+        automatic,
+        chosen,
+        missing,
     })
 }
 
@@ -1109,6 +1157,52 @@ fn watch_idle(app: &AppHandle) {
     });
 }
 
+/// Redraw the card when a network card comes, goes or changes address under it.
+///
+/// One thread for as long as a card is up. It only does anything on the local
+/// network with a code on screen, and only when what it read has changed: a
+/// redraw replaces whatever hint the card is showing. A card with no code is
+/// left alone, because what it says is why there is none.
+///
+/// Polled for the reason in [`watch_startup`]: being told would take a different
+/// call on each platform.
+fn watch_networks(app: &AppHandle) {
+    let Some(remote) = app.try_state::<Remote>() else {
+        return;
+    };
+    if remote.network_watch.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut settled = tunnel::Settled::new(tunnel::networks());
+        loop {
+            std::thread::sleep(NETWORK_TICK);
+
+            let Some(remote) = app.try_state::<Remote>() else {
+                return;
+            };
+            if !remote.card.load(Ordering::SeqCst) {
+                remote.network_watch.store(false, Ordering::SeqCst);
+                // A card opened between those two lines found this still
+                // running and started no watch of its own, so this goes on.
+                if !remote.card.load(Ordering::SeqCst)
+                    || remote.network_watch.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+            }
+            if remote.channel() != TunnelType::Lan || remote.showing.lock().unwrap().is_none() {
+                continue;
+            }
+            if settled.changed(tunnel::networks()) {
+                redraw(&app, &remote, None);
+            }
+        }
+    });
+}
+
 /// The card's channel switch.
 ///
 /// Every paired phone has to scan again on the new channel — the browser scopes
@@ -1206,6 +1300,46 @@ fn switch_to(app: &AppHandle, kind: TunnelType) {
         crate::settings::set_channel(&app, kind);
 
         let started = remote.switch(kind).and_then(|()| remote.start());
+        present(&app, &remote, started);
+    });
+}
+
+/// The card's network picker: publish this card's address, or go back to
+/// choosing one automatically for an empty `id`.
+///
+/// Asks nothing first, unlike [`channel`]: the fence admits every address this
+/// machine has, so a phone paired at the old one goes on working there.
+pub fn network(app: &AppHandle, id: &str) {
+    /// How many picks there have been, counted as they arrive.
+    static PICKS: AtomicU64 = AtomicU64::new(0);
+    /// Held by the one being acted on.
+    static ACTING: Mutex<()> = Mutex::new(());
+
+    let app = app.clone();
+    let id = id.to_string();
+    let pick = PICKS.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        // Arrow keys on the closed list pick once a press, and the threads they
+        // start can get here in any order. One at a time, and only the last.
+        let _acting = ACTING.lock().unwrap_or_else(|held| held.into_inner());
+        if PICKS.load(Ordering::SeqCst) != pick {
+            return;
+        }
+        let Some(remote) = app.try_state::<Remote>() else {
+            return;
+        };
+        // Only from the card, for the reason in `start_channel`.
+        if !remote.card.load(Ordering::Relaxed) || remote.channel() != TunnelType::Lan {
+            return;
+        }
+
+        // A card unplugged while the list was open is not written down; the
+        // redraw below takes it off the list.
+        if id.is_empty() || tunnel::networks().0.iter().any(|one| one.id == id) {
+            crate::settings::set_lan_network(&app, &id);
+        }
+
+        let started = remote.start();
         present(&app, &remote, started);
     });
 }
@@ -1469,7 +1603,15 @@ fn paired(shared: &Shared) {
 /// Does nothing when no card is up: the state it would draw is read out of the
 /// store each time rather than kept anywhere, so there is never a stale view to
 /// catch up.
+///
+/// The network cards are read again for the picker, so the address goes with
+/// them: a dock plugged in or pulled out since the last draw would otherwise
+/// leave the list naming one card and the QR code another.
 fn redraw(app: &AppHandle, remote: &Remote, hint: Option<String>) {
+    if remote.showing.lock().unwrap().is_some() && remote.follow() {
+        remint(remote);
+    }
+
     let Some(showing) = remote.showing.lock().unwrap().clone() else {
         // No nonce. There may still be a card — a tunnel coming up, or one the
         // idle timer just took down — and it is the thing with something new on
@@ -1496,6 +1638,7 @@ fn redraw(app: &AppHandle, remote: &Remote, hint: Option<String>) {
             hint,
             channel,
             setup: setup(app, remote, channel),
+            networks: networks(app, channel),
             public: exposed(app),
             style_patch: style::enabled(),
             forget_on_exit: crate::settings::forget_pairings_on_exit(app),

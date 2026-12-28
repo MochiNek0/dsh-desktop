@@ -364,6 +364,23 @@ pub fn set_channel(app: &AppHandle, kind: crate::remote::TunnelType) {
     write(app, CHANNEL_KEY, Value::String(kind.name().to_string()));
 }
 
+/// The network card whose address goes on the local network's QR code. Absent
+/// is the automatic choice; see [`crate::remote::network`].
+const LAN_NETWORK_KEY: &str = "remoteLanNetwork";
+
+pub fn lan_network(app: &AppHandle) -> Option<String> {
+    read(app)
+        .get(LAN_NETWORK_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|id| !id.is_empty())
+}
+
+/// Remember the card, or `""` to go back to choosing one automatically.
+pub fn set_lan_network(app: &AppHandle, id: &str) {
+    write(app, LAN_NETWORK_KEY, Value::from(id));
+}
+
 /// The hostname a Cloudflare named tunnel publishes — `dsh.example.com`, bare.
 ///
 /// Here rather than beside the token, and that split is deliberate. A hostname

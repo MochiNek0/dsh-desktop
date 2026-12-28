@@ -80,7 +80,7 @@ impl Harness {
     fn raise(answer: bool) -> Option<Self> {
         // A machine with no network has no authority to publish, and the fence
         // would refuse everything. Nothing to test there.
-        super::tunnel::best_address()?;
+        super::tunnel::best_address(None)?;
 
         let runtime = runtime();
         let _guard = runtime.enter();

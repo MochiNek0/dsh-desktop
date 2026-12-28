@@ -128,7 +128,13 @@ windows = { version = "0.61", features = [
 ] }
 # Job objects: the kernel-side backstop that kills the dsh process tree when the
 # app dies without running its own shutdown. See `server::Job`.
+#
+# And the network cards' descriptions and gateways, which `if-addrs` leaves out;
+# see `remote::tunnel::adapters`.
 windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper", # GetAdaptersAddresses
+    "Win32_NetworkManagement_Ndis",     # in the signature of the struct it fills
+    "Win32_Networking_WinSock",         # likewise
     "Win32_System_JobObjects",
     "Win32_System_Power",     # SetThreadExecutionState; see `awake`
     "Win32_System_Threading", # the limit structs job objects are configured with

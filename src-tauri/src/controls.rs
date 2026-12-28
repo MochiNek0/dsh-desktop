@@ -286,6 +286,9 @@ pub enum Action {
     /// Move the gateway to another channel. Carries the one the card asked
     /// for, already resolved to something this build implements.
     RemoteChannel(crate::remote::TunnelType),
+    /// Put another network card's address on the QR code, by its id; empty is
+    /// the automatic choice.
+    RemoteNetwork(String),
     /// Start the channel that is already selected. The way back from a tunnel
     /// that fell over, and from the idle timer having taken one down.
     RemoteStart,
@@ -454,6 +457,12 @@ pub fn action(url: &Url) -> Option<Action> {
             .find_map(|(key, value)| (key == "to").then(|| value.into_owned()))
             .and_then(|name| crate::remote::TunnelType::named(&name))
             .map(Action::RemoteChannel),
+        // Empty is a choice here, and checked against the cards there are by
+        // [`crate::remote::network`].
+        "remote-network" => url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "id").then(|| value.into_owned()))
+            .map(Action::RemoteNetwork),
         "remote-start" => Some(Action::RemoteStart),
         "remote-public-off" => Some(Action::RemoteStopPublic),
         // The one verb on this channel carrying something that must not be
@@ -664,6 +673,7 @@ pub fn perform(app: &AppHandle, action: Action) {
         Action::RemoteKickAll => return crate::remote::kick_all(app),
         Action::RemoteRefresh => return crate::remote::refresh(app),
         Action::RemoteChannel(kind) => return crate::remote::channel(app, kind),
+        Action::RemoteNetwork(id) => return crate::remote::network(app, &id),
         Action::RemoteStart => return crate::remote::start_channel(app),
         Action::RemoteStopPublic => return crate::remote::stop_public(app),
         // Not logged, and not traced. See the parser for this verb.
