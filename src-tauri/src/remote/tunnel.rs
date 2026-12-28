@@ -539,6 +539,21 @@ pub fn addresses() -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Read the network cards again for a LAN tunnel that is up, and answer whether
+/// it now publishes another address than it did.
+///
+/// Nothing else is touched: another channel, one that is not running, and a
+/// machine that has no address to offer at the moment all stay as they are.
+pub fn follow(tunnel: &mut dyn RemoteTunnel, port: u16) -> bool {
+    if tunnel.tunnel_type() != TunnelType::Lan {
+        return false;
+    }
+    let before = tunnel.state();
+    matches!(before, TunnelState::Running { .. })
+        && tunnel.start(port).is_ok()
+        && tunnel.state() != before
+}
+
 /// The one to put on the QR code.
 ///
 /// Three things decide it, in this order. An address that is not on a network
@@ -589,9 +604,17 @@ struct Card {
 }
 
 impl Card {
-    /// The name and the description together, for [`is_virtual`] to search.
-    fn label(&self) -> String {
-        format!("{} {}", self.name, self.description)
+    /// Whether this is a card that only software is behind, going by its name
+    /// and its driver's.
+    ///
+    /// A hypervisor's driver says that on both sides of the glass. On the host
+    /// it is a network of this machine's own, with no router on it. In a guest,
+    /// or behind an external switch, it is the machine's one way out: there it
+    /// has a gateway, and calling it virtual would lose to a proxy's TUN card.
+    fn simulated(&self) -> bool {
+        let driver = self.description.to_ascii_lowercase();
+        let way_out = self.gateway && HYPERVISORS.iter().any(|name| driver.contains(name));
+        is_virtual(&self.name) || (is_virtual(&driver) && !way_out)
     }
 }
 
@@ -640,7 +663,7 @@ fn pick<'a>(
             .filter(|card| reachable(card.address) && id.is_none_or(|id| card.id == id))
             .max_by_key(|card| {
                 (
-                    rank(&card.label(), Some(card.address) == routed),
+                    rank(card.simulated(), Some(card.address) == routed),
                     card.gateway,
                 )
             })
@@ -649,6 +672,7 @@ fn pick<'a>(
 }
 
 /// A card the user can pick for the QR code.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Network {
     /// See [`Card::id`].
     pub id: String,
@@ -669,6 +693,37 @@ pub fn networks() -> (Vec<Network>, Option<Ipv4Addr>) {
     (offered(&cards, routed), automatic)
 }
 
+/// Tells a network that has changed from one that is changing.
+///
+/// Plugging a dock in or moving to another Wi-Fi goes through several states in
+/// a second or two — no address, a link-local one, the lease — and only where
+/// it ends up is worth a new QR code. So a change counts once it has been seen
+/// twice running.
+pub struct Settled<T> {
+    acted_on: T,
+    seen: T,
+}
+
+impl<T: Clone + PartialEq> Settled<T> {
+    pub fn new(now: T) -> Self {
+        Self {
+            acted_on: now.clone(),
+            seen: now,
+        }
+    }
+
+    /// Take a reading, and answer whether there is a change to act on.
+    pub fn changed(&mut self, now: T) -> bool {
+        let steady = now == self.seen;
+        self.seen = now;
+        if !steady || self.seen == self.acted_on {
+            return false;
+        }
+        self.acted_on = self.seen.clone();
+        true
+    }
+}
+
 /// One entry a card, however many addresses it holds: the choice is of a card.
 fn offered(cards: &[Card], routed: Option<Ipv4Addr>) -> Vec<Network> {
     let mut networks: Vec<Network> = Vec::new();
@@ -684,7 +739,7 @@ fn offered(cards: &[Card], routed: Option<Ipv4Addr>) -> Vec<Network> {
             name: best.name.clone(),
             description: best.description.clone(),
             address: best.address,
-            simulated: is_virtual(&best.label()),
+            simulated: best.simulated(),
         });
     }
     networks.sort_by_key(|network| network.simulated);
@@ -699,7 +754,7 @@ struct Adapter {
     description: String,
     /// Whether it has an IPv4 default gateway.
     gateway: bool,
-    /// Whether Windows says it is not connected.
+    /// Whether Windows says it is not connected. See [`carries_nothing`].
     down: bool,
 }
 
@@ -714,7 +769,6 @@ fn adapters() -> HashMap<String, Adapter> {
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
-    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusDown;
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     let mut found = HashMap::new();
@@ -759,13 +813,32 @@ fn adapters() -> HashMap<String, Adapter> {
                 Adapter {
                     description: unsafe { wide(adapter.Description) },
                     gateway: !adapter.FirstGatewayAddress.is_null(),
-                    down: adapter.OperStatus == IfOperStatusDown,
+                    down: carries_nothing(adapter.OperStatus),
                 },
             );
         }
         break;
     }
     found
+}
+
+/// Whether a card in this state cannot pass traffic, whatever address it kept.
+///
+/// `Unknown` and `Testing` are not on the list: some drivers never report
+/// anything better, and a card that works is not dropped on their word.
+#[cfg(windows)]
+fn carries_nothing(status: windows_sys::Win32::NetworkManagement::Ndis::IF_OPER_STATUS) -> bool {
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        IfOperStatusDormant, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
+    };
+
+    [
+        IfOperStatusDown,
+        IfOperStatusDormant,
+        IfOperStatusNotPresent,
+        IfOperStatusLowerLayerDown,
+    ]
+    .contains(&status)
 }
 
 /// Nothing: elsewhere the interface name (`vboxnet0`, `docker0`) is the
@@ -824,8 +897,7 @@ fn is_virtual(name: &str) -> bool {
 /// Physical network cards (Wi-Fi, Ethernet) always beat virtual adapters
 /// (Docker, WSL, Clash TUN, Tailscale) so that proxy or VPN software hijacking
 /// the default route does not publish an address a LAN phone cannot reach.
-fn rank(name: &str, routed: bool) -> u32 {
-    let virtual_card = is_virtual(name);
+fn rank(virtual_card: bool, routed: bool) -> u32 {
     match (virtual_card, routed) {
         (false, true) => 4,
         (false, false) => 3,
@@ -889,6 +961,10 @@ const VIRTUAL: &[&str] = &[
     "tap",
 ];
 
+/// The entries of [`VIRTUAL`] whose driver is also what a virtual machine's own
+/// card runs on. See [`Card::simulated`].
+const HYPERVISORS: &[&str] = &["hyper-v", "vmware", "virtualbox"];
+
 /// The address the default route leaves through, or `None` on a machine with no
 /// route at all.
 ///
@@ -912,6 +988,85 @@ fn routed_address() -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::rank`], for a card known only by its name.
+    fn rank(name: &str, routed: bool) -> u32 {
+        super::rank(is_virtual(name), routed)
+    }
+
+    /// Inside a Hyper-V guest the driver of the only real card is Hyper-V's,
+    /// and a TUN outside the Fake-IP range holds the default route.
+    #[test]
+    fn a_guests_own_card_beats_its_proxy() {
+        let guest = Card {
+            description: "Microsoft Hyper-V Network Adapter".into(),
+            ..card("以太网", [192, 168, 1, 20], true)
+        };
+        let tun = card("sing-tun", [172, 19, 0, 1], true);
+        let routed = Some(tun.address);
+        let cards = [guest, tun];
+        assert_eq!(pick(&cards, None, routed).unwrap().name, "以太网");
+
+        // The same driver with no router on it is the host's side.
+        let host = Card { gateway: false, ..cards.into_iter().next().unwrap() };
+        assert!(host.simulated());
+        // And a gateway excuses nothing else: a proxy's card has one too.
+        let proxy = Card {
+            description: "WireGuard Tunnel".into(),
+            ..card("以太网 4", [10, 0, 0, 2], true)
+        };
+        assert!(proxy.simulated());
+    }
+
+    #[test]
+    fn a_change_is_acted_on_once_and_only_when_it_has_settled() {
+        let mut settled = Settled::new("wifi");
+        assert!(!settled.changed("wifi"));
+        assert!(!settled.changed("no lease yet"));
+        assert!(!settled.changed("dock"));
+        assert!(settled.changed("dock"));
+        assert!(!settled.changed("dock"), "once");
+        // Gone and back between two readings is no change at all.
+        assert!(!settled.changed("no lease yet"));
+        assert!(!settled.changed("dock"));
+        assert!(!settled.changed("dock"));
+    }
+
+    #[test]
+    fn a_lan_tunnel_follows_the_machine_to_another_address() {
+        // Documentation range: never this machine's own.
+        let stale = || Some("http://192.0.2.1:4000".to_string());
+        let mut tunnel = LanTunnel { app: None, port: Some(4000), base: stale() };
+        if let Some(address) = best_address(None) {
+            assert!(follow(&mut tunnel, 4000));
+            assert_eq!(tunnel.base, Some(format!("http://{address}:4000")));
+            assert!(!follow(&mut tunnel, 4000), "nothing moved since");
+        } else {
+            assert!(!follow(&mut tunnel, 4000));
+            assert_eq!(tunnel.base, stale());
+        }
+
+        let mut stopped = LanTunnel::default();
+        assert!(!follow(&mut stopped, 4000));
+        assert_eq!(stopped.base, None, "a stopped tunnel is not raised");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_card_that_cannot_carry_traffic_is_dropped() {
+        use windows_sys::Win32::NetworkManagement::Ndis::*;
+        for status in [
+            IfOperStatusDown,
+            IfOperStatusDormant,
+            IfOperStatusNotPresent,
+            IfOperStatusLowerLayerDown,
+        ] {
+            assert!(carries_nothing(status));
+        }
+        for status in [IfOperStatusUp, IfOperStatusUnknown, IfOperStatusTesting] {
+            assert!(!carries_nothing(status));
+        }
+    }
 
     /// For LAN pairing, a physical network card must always beat a virtual adapter,
     /// even if the virtual adapter (e.g. Clash TUN, VPN) has hijacked the default route.
